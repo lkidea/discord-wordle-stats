@@ -14,7 +14,13 @@ import {
   setLastMessageId,
   setLatestStatSummary,
 } from '../data.ts';
-import { assertTextChannel, canSendMessage, isScoreSummaryMessage } from './utils.ts';
+import {
+  assertTextChannel,
+  canSendMessage,
+  isScoreSummaryMessage,
+  parseUtcDate,
+  splitLinesIntoMessages,
+} from './utils.ts';
 
 import type {
   ChannelType,
@@ -26,11 +32,14 @@ import type {
 import type { Logger } from 'pino';
 
 import type { NicknameEntry, ResultDoc, UserStats, Winner } from '../data.ts';
+import type { ParsedUtcDate } from './utils.ts';
 
 // Points assigned for a failed Wordle attempt (X)
 const DEFAULT_FAIL_SCORE = 7;
 
 const DEFAULT_MIN_PLAYS = 0;
+
+const DEFAULT_MIN_DATE_TIMESTAMP = Date.UTC(2025, 4, 1);
 
 export type SortMode = 'average' | 'confidence';
 
@@ -79,19 +88,25 @@ function maxString(a: string, b: string): string {
 interface SaveHistoricalResultsInput {
   logger: Logger;
   ignoreCache: boolean;
-  historyDays?: number;
+  fetchStartTimestamp?: number;
   guildId: string;
   channel: GuildTextBasedChannel;
 }
 
 async function saveHistoricalResults(input: SaveHistoricalResultsInput) {
-  const { logger, ignoreCache, historyDays, guildId, channel } = input;
+  const { logger, ignoreCache, fetchStartTimestamp, guildId, channel } = input;
   const channelId = channel.id;
-  logger.info({ clearCache: ignoreCache, historyDays, channelId }, 'Parsing historical results');
+  logger.info(
+    { ignoreCache, fetchStartTimestamp, channelId },
+    'Parsing historical results',
+  );
 
-  const minDateTimestamp = historyDays
-    ? Date.now() - historyDays * 24 * 60 * 60 * 1000
-    : new Date('2025-05-01').getTime();
+  // When ignoreCache is true and a start-date was explicitly passed, only re-scrape back to that date.
+  // For an initial backfill (no lastMessageId), always backfill at least to DEFAULT_MIN_DATE_TIMESTAMP
+  // so all-time queries remain complete.
+  const minDateTimestamp = ignoreCache
+    ? (fetchStartTimestamp ?? DEFAULT_MIN_DATE_TIMESTAMP)
+    : Math.min(DEFAULT_MIN_DATE_TIMESTAMP, fetchStartTimestamp ?? DEFAULT_MIN_DATE_TIMESTAMP);
 
   let lastMessageId = onlyCache ? undefined : await getLastMessageId(guildId, channelId);
 
@@ -167,15 +182,45 @@ async function saveHistoricalResults(input: SaveHistoricalResultsInput) {
   }
 }
 
+function filterResultsByDateRange(
+  results: ResultDoc[],
+  startTimestamp?: number,
+  endTimestamp?: number,
+): ResultDoc[] {
+  return results.filter((result) => {
+    if (startTimestamp !== undefined && result.timestamp < startTimestamp) return false;
+    if (endTimestamp !== undefined && result.timestamp > endTimestamp) return false;
+    return true;
+  });
+}
+
+function formatDateRangeLabel(
+  startDate?: ParsedUtcDate,
+  endDate?: ParsedUtcDate,
+): string | undefined {
+  if (startDate && endDate) return `${startDate.normalized} to ${endDate.normalized}`;
+  if (startDate) return `from ${startDate.normalized}`;
+  if (endDate) return `until ${endDate.normalized}`;
+  return undefined;
+}
+
 function getLatestResult(results: ResultDoc[]): ResultDoc {
   let latestResult: ResultDoc | undefined;
   for (const result of results) {
-    if (!latestResult || new Date(result.timestamp) > new Date(latestResult.timestamp)) {
+    if (!latestResult || result.timestamp > latestResult.timestamp) {
       latestResult = result;
     }
   }
   if (!latestResult) throw new Error('No Wordle results available to parse.');
   return latestResult;
+}
+
+function sortUserStats(userStats: UserStats[], sortMode: SortMode): UserStats[] {
+  // Sort by score ascending, then count descending for ties
+  if (sortMode === 'average') {
+    return userStats.toSorted((a, b) => a.average - b.average || b.count - a.count);
+  }
+  return userStats.toSorted((a, b) => a.upperBound - b.upperBound || b.count - a.count);
 }
 
 async function matchNicknames(
@@ -314,9 +359,10 @@ function renderRank(rank: number): string {
   return `#**${rank.toFixed(0)}:**`;
 }
 
-export async function handleStats(
+async function runStats(
   interaction: ChatInputCommandInteraction<'cached' | 'raw'>,
   logger: Logger,
+  maxPlayers?: number,
 ): Promise<void> {
   const { guildId } = interaction;
 
@@ -329,35 +375,76 @@ export async function handleStats(
   const channelId = channel.id;
 
   const ignoreCache = interaction.options.getBoolean('ignore-cache', false) ?? false;
+  const allTime = interaction.options.getBoolean('all-time', false) ?? false;
+  const rawStartDate = interaction.options.getString('start-date', false) ?? undefined;
+  const rawEndDate = interaction.options.getString('end-date', false) ?? undefined;
 
-  const historyDays = interaction.options.getInteger('history-days', false) ?? undefined;
+  if (allTime && (rawStartDate !== undefined || rawEndDate !== undefined)) {
+    throw new Error('Cannot combine all-time with start-date or end-date.');
+  }
 
-  if (historyDays !== undefined && historyDays < 0)
-    throw new Error('history-days must be positive');
+  const parsedOptionStart =
+    rawStartDate === undefined ? undefined : parseUtcDate(rawStartDate, 'start-date');
+  const parsedOptionEnd =
+    rawEndDate === undefined ? undefined : parseUtcDate(rawEndDate, 'end-date');
 
   const channelSettings = await getChannelSettings(guildId, channelId);
 
-  const failScore =
-    interaction.options.getInteger('fail-score', false) ??
-    channelSettings?.failScore ??
-    DEFAULT_FAIL_SCORE;
-  const sortMode: SortMode =
-    (interaction.options.getString('sort-mode', false) as SortMode | undefined) ??
-    channelSettings?.sortMode ??
-    'confidence';
-  const minPlays =
-    interaction.options.getInteger('min-plays', false) ??
-    channelSettings?.minPlays ??
-    DEFAULT_MIN_PLAYS;
+  const parsedChannelStart = channelSettings?.startDate
+    ? parseUtcDate(channelSettings.startDate, 'start-date')
+    : undefined;
+
+  const effectiveStartDate = allTime ? undefined : (parsedOptionStart ?? parsedChannelStart);
+  const effectiveEndDate = allTime ? undefined : parsedOptionEnd;
+
+  if (
+    effectiveStartDate &&
+    effectiveEndDate &&
+    effectiveStartDate.startTimestamp > effectiveEndDate.endTimestamp
+  ) {
+    throw new Error(
+      `end-date (${effectiveEndDate.normalized}) is before start-date (${effectiveStartDate.normalized}). Pass start-date or all-time:true to query an earlier range.`,
+    );
+  }
+
+  const optionFailScore = interaction.options.getInteger('fail-score', false) ?? undefined;
+  const optionSortMode =
+    (interaction.options.getString('sort-mode', false) as SortMode | null) ?? undefined;
+  const optionMinPlays = interaction.options.getInteger('min-plays', false) ?? undefined;
+
+  const failScore = optionFailScore ?? channelSettings?.failScore ?? DEFAULT_FAIL_SCORE;
+  const sortMode: SortMode = optionSortMode ?? channelSettings?.sortMode ?? 'confidence';
+  const minPlays = optionMinPlays ?? channelSettings?.minPlays ?? DEFAULT_MIN_PLAYS;
   const playerBlocklist = channelSettings?.playerBlocklist ?? [];
 
   await interaction.deferReply({
     flags: isDev ? MessageFlags.Ephemeral : undefined,
   });
 
-  await saveHistoricalResults({ logger, ignoreCache, historyDays, guildId, channel });
+  await saveHistoricalResults({
+    logger,
+    ignoreCache,
+    fetchStartTimestamp: parsedOptionStart?.startTimestamp,
+    guildId,
+    channel,
+  });
 
-  const results = await getResults(guildId, channelId);
+  const allResults = await getResults(guildId, channelId);
+  const results = filterResultsByDateRange(
+    allResults,
+    effectiveStartDate?.startTimestamp,
+    effectiveEndDate?.endTimestamp,
+  );
+
+  const dateRangeLabel = formatDateRangeLabel(effectiveStartDate, effectiveEndDate);
+
+  if (results.length === 0) {
+    const rangeSuffix = dateRangeLabel ? ` (${dateRangeLabel})` : '';
+    await interaction.editReply({
+      content: `No Wordle results found in ${channelMention(channelId)}${rangeSuffix}.`,
+    });
+    return;
+  }
 
   const latestResult = getLatestResult(results);
 
@@ -372,25 +459,29 @@ export async function handleStats(
     playerBlocklist,
   );
 
-  await setLatestStatSummary({
-    guildId,
-    channelId,
-    userStats,
-    timestamp: latestResult.timestamp,
-    messageId: latestResult.messageId,
-  });
+  const hasTemporaryOverrides =
+    allTime ||
+    rawStartDate !== undefined ||
+    rawEndDate !== undefined ||
+    optionFailScore !== undefined ||
+    optionSortMode !== undefined ||
+    optionMinPlays !== undefined;
 
-  let sortedUserStats: UserStats[] = [];
-  // Sort by score ascending, then count descending for ties
-  if (sortMode === 'average') {
-    sortedUserStats = userStats.toSorted((a, b) => a.average - b.average || b.count - a.count);
-  } else if (sortMode === 'confidence') {
-    sortedUserStats = userStats.toSorted(
-      (a, b) => a.upperBound - b.upperBound || b.count - a.count,
-    );
+  if (!hasTemporaryOverrides) {
+    await setLatestStatSummary({
+      guildId,
+      channelId,
+      userStats,
+      timestamp: latestResult.timestamp,
+      messageId: latestResult.messageId,
+    });
   }
 
-  const statsLines = sortedUserStats.map((stats, index) => {
+  const sortedUserStats = sortUserStats(userStats, sortMode);
+  const displayedUserStats =
+    maxPlayers === undefined ? sortedUserStats : sortedUserStats.slice(0, maxPlayers);
+
+  const statsLines = displayedUserStats.map((stats, index) => {
     const rank = index + 1;
     const idDisplay = stats.isNickname
       ? stats.userIdOrNickname
@@ -408,9 +499,23 @@ export async function handleStats(
 
   const sortDescription =
     sortMode === 'average' ? 'average score' : '95% confidence upper bound (U)';
+
+  let titlePrefix = 'Stats';
+  if (allTime && maxPlayers !== undefined) {
+    titlePrefix = `All-time top ${maxPlayers} stats`;
+  } else if (allTime) {
+    titlePrefix = 'All-time stats';
+  } else if (maxPlayers !== undefined) {
+    titlePrefix = `Top ${maxPlayers} stats`;
+  }
+
+  const metaParts: string[] = [];
+  if (dateRangeLabel) metaParts.push(dateRangeLabel);
+  metaParts.push(`fails score as ${failScore}`);
+
   const contentLines = [
-    `-# Stats for ${results.length} game${results.length === 1 ? '' : 's'} in ${channelMention(channelId)} (fails score as ${failScore}). Sorted by ${sortDescription}.`,
-    ...statsLines,
+    `-# ${titlePrefix} for ${results.length} game${results.length === 1 ? '' : 's'} in ${channelMention(channelId)} (${metaParts.join(', ')}). Sorted by ${sortDescription}.`,
+    ...(statsLines.length > 0 ? statsLines : ['No players match the current filters.']),
   ];
 
   if (unresolvedNicknames.length > 0) {
@@ -419,20 +524,40 @@ export async function handleStats(
     );
   }
 
-  const reactCtaMessage = canSendMessage(interaction.channel)
-    ? ''
-    : `-# btw, this bot can now reply to the daily results when the ranks change. Add the new Send Messages permission with /invite`;
-
-  // truncate to fit within Discord message limit
-  while (contentLines.join('\n').length > 2000 - reactCtaMessage.length) {
-    contentLines.pop();
+  if (!canSendMessage(interaction.channel)) {
+    contentLines.push(
+      `-# btw, this bot can reply to the daily results when the ranks change if it has the Send Messages permission.`,
+    );
   }
 
-  if (reactCtaMessage) contentLines.push(reactCtaMessage);
+  const [firstChunk, ...followUpChunks] = splitLinesIntoMessages(contentLines);
 
   await interaction.editReply({
-    content: contentLines.join('\n'),
+    content: firstChunk ?? 'No stats available.',
   });
+
+  /* eslint-disable no-await-in-loop */
+  for (const chunk of followUpChunks) {
+    await interaction.followUp({
+      content: chunk,
+      flags: isDev ? MessageFlags.Ephemeral : undefined,
+    });
+  }
+  /* eslint-enable no-await-in-loop */
+}
+
+export async function handleStats(
+  interaction: ChatInputCommandInteraction<'cached' | 'raw'>,
+  logger: Logger,
+): Promise<void> {
+  await runStats(interaction, logger);
+}
+
+export async function handleStatsTop10(
+  interaction: ChatInputCommandInteraction<'cached' | 'raw'>,
+  logger: Logger,
+): Promise<void> {
+  await runStats(interaction, logger, 10);
 }
 
 export async function handleResultsMessageCreated(
@@ -453,15 +578,25 @@ export async function handleResultsMessageCreated(
     channel,
   });
 
-  const results = await getResults(guildId, channelId);
+  const channelSettings = await getChannelSettings(guildId, channelId);
+  const startTimestamp = channelSettings?.startDate
+    ? parseUtcDate(channelSettings.startDate, 'start-date').startTimestamp
+    : undefined;
+
+  const allResults = await getResults(guildId, channelId);
+  const results = filterResultsByDateRange(allResults, startTimestamp);
+
+  if (results.length === 0) {
+    logger.info('No results within configured start-date, skipping ranking change');
+    return;
+  }
 
   const latestResult = getLatestResult(results);
 
   await matchNicknames(results, guildId, channel);
 
-  const channelSettings = await getChannelSettings(guildId, channelId);
-
   const failScore = channelSettings?.failScore ?? DEFAULT_FAIL_SCORE;
+  const sortMode: SortMode = channelSettings?.sortMode ?? 'confidence';
   const minPlays = channelSettings?.minPlays ?? DEFAULT_MIN_PLAYS;
   const playerBlocklist = channelSettings?.playerBlocklist ?? [];
 
@@ -493,13 +628,8 @@ export async function handleResultsMessageCreated(
     return;
   }
 
-  const prevSortedUserStats = prevUserStats.toSorted(
-    (a, b) => a.upperBound - b.upperBound || b.count - a.count,
-  );
-
-  const newSortedUserStats = newUserStats.toSorted(
-    (a, b) => a.upperBound - b.upperBound || b.count - a.count,
-  );
+  const prevSortedUserStats = sortUserStats(prevUserStats, sortMode);
+  const newSortedUserStats = sortUserStats(newUserStats, sortMode);
 
   const prevUserRank = new Map<string, number>();
   for (const [index, userStat] of prevSortedUserStats.entries()) {
