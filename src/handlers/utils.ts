@@ -1,4 +1,4 @@
-import { GuildMember, OAuth2Scopes, PermissionFlagsBits, TextChannel } from 'discord.js';
+import { OAuth2Scopes, PermissionFlagsBits, TextChannel } from 'discord.js';
 
 import { ownerId } from '../config.ts';
 
@@ -12,18 +12,15 @@ import type {
 } from 'discord.js';
 
 export function assertModerator(interaction: ChatInputCommandInteraction): void {
-  const { member } = interaction;
   const MODERATOR_PERMISSIONS: PermissionResolvable[] = [
     'Administrator',
     'ManageChannels',
     'KickMembers',
     'MoveMembers',
   ];
-  let isModerator = false;
-  if (member instanceof GuildMember) {
-    isModerator =
-      MODERATOR_PERMISSIONS.some((p) => member.permissions.has(p)) || ownerId === member.id;
-  }
+  const isOwner = ownerId !== undefined && interaction.user.id === ownerId;
+  const isModerator =
+    isOwner || MODERATOR_PERMISSIONS.some((p) => interaction.memberPermissions?.has(p) ?? false);
   if (!isModerator) throw new Error('You do not have permission to use this command');
 }
 
@@ -50,7 +47,8 @@ export function canSendMessage(channel: Channel | null): boolean {
   const permissions = channel.permissionsFor(botMember);
   return (
     permissions.has(PermissionFlagsBits.ViewChannel) &&
-    permissions.has(PermissionFlagsBits.SendMessages)
+    permissions.has(PermissionFlagsBits.SendMessages) &&
+    permissions.has(PermissionFlagsBits.ReadMessageHistory)
   );
 }
 
