@@ -11,6 +11,14 @@ export interface UserNicknames {
   nicknames: string[];
 }
 
+function normalizeNickname(raw: string): string {
+  const normalized = raw.trim().replace(/^@/, '').trim();
+  if (!normalized) {
+    throw new Error('Nickname cannot be empty.');
+  }
+  return normalized;
+}
+
 export async function handleAddNickname(
   interaction: ChatInputCommandInteraction<'cached' | 'raw'>,
   logger: Logger,
@@ -20,7 +28,7 @@ export async function handleAddNickname(
   assertModerator(interaction);
 
   const user = interaction.options.getUser('user', true);
-  const nickname = interaction.options.getString('nickname', true);
+  const nickname = normalizeNickname(interaction.options.getString('nickname', true));
 
   logger.info({ nickname, userId: user.id }, 'Adding nickname');
 
@@ -39,7 +47,7 @@ export async function handleRemoveNickname(
 
   assertModerator(interaction);
 
-  const nickname = interaction.options.getString('nickname', true);
+  const nickname = normalizeNickname(interaction.options.getString('nickname', true));
 
   logger.info({ nickname }, 'Removing nickname');
   const removed = await removeNickname(guildId, nickname);
