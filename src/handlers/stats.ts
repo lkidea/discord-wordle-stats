@@ -81,8 +81,8 @@ function parseWinners(content: string): Winner[] {
   });
 }
 
-function maxString(a: string, b: string): string {
-  return a > b ? a : b;
+function maxSnowflake(a: string, b: string): string {
+  return BigInt(a) > BigInt(b) ? a : b;
 }
 
 interface SaveHistoricalResultsInput {
@@ -101,25 +101,26 @@ async function saveHistoricalResults(input: SaveHistoricalResultsInput) {
     'Parsing historical results',
   );
 
-  // When ignoreCache is true and a start-date was explicitly passed, only re-scrape back to that date.
-  // For an initial backfill (no lastMessageId), always backfill at least to DEFAULT_MIN_DATE_TIMESTAMP
-  // so all-time queries remain complete.
-  const minDateTimestamp = ignoreCache
-    ? (fetchStartTimestamp ?? DEFAULT_MIN_DATE_TIMESTAMP)
-    : Math.min(DEFAULT_MIN_DATE_TIMESTAMP, fetchStartTimestamp ?? DEFAULT_MIN_DATE_TIMESTAMP);
-
   let lastMessageId = onlyCache ? undefined : await getLastMessageId(guildId, channelId);
+  const hasExistingCache = !!lastMessageId;
+
+  // Only restrict reverse-chronological scans to fetchStartTimestamp when a full cache already
+  // exists. On an empty cache, always backfill to at least DEFAULT_MIN_DATE_TIMESTAMP so all-time
+  // queries are never silently incomplete.
+  const minDateTimestamp =
+    ignoreCache && hasExistingCache
+      ? (fetchStartTimestamp ?? DEFAULT_MIN_DATE_TIMESTAMP)
+      : Math.min(DEFAULT_MIN_DATE_TIMESTAMP, fetchStartTimestamp ?? DEFAULT_MIN_DATE_TIMESTAMP);
 
   let lastProcessedMessage: string | undefined;
   let processedMessagesCount = 0;
   let continueFetchingMessages = true;
 
   /**
-   * If ignoreCache is false and we have a lastMessage, process the message history chronologically until we run out of new messages
-   * Else, process the message history in reverse chronological order until the minDateTimestamp
+   * If ignoreCache is false and we have a lastMessage, process the message history chronologically until we run out of new messages.
+   * Else, process the message history in reverse chronological order until minDateTimestamp.
    */
-  const fetchChronologically = !ignoreCache && !!lastMessageId;
-  if (fetchChronologically) lastProcessedMessage = lastMessageId;
+  const fetchChronologically = !ignoreCache && hasExistingCache;
 
   logger.debug({ lastMessageId, fetchChronologically }, 'Fetching message history');
 
@@ -130,8 +131,8 @@ async function saveHistoricalResults(input: SaveHistoricalResultsInput) {
       const fetchOptions: FetchMessagesOptions = {
         limit: BATCH_SIZE,
       };
-      if (fetchChronologically) {
-        fetchOptions.after = lastProcessedMessage;
+      if (fetchChronologically && lastMessageId) {
+        fetchOptions.after = lastMessageId;
       } else {
         fetchOptions.before = lastProcessedMessage;
       }
@@ -145,7 +146,7 @@ async function saveHistoricalResults(input: SaveHistoricalResultsInput) {
 
       const newResults: Omit<ResultDoc, 'type'>[] = [];
       for (const msg of messageBatch.values()) {
-        lastMessageId = lastMessageId ? maxString(msg.id, lastMessageId) : msg.id;
+        lastMessageId = lastMessageId ? maxSnowflake(msg.id, lastMessageId) : msg.id;
         lastProcessedMessage = msg.id;
 
         // when processing reverse-chronological, stop when we reach the min timestamp
@@ -402,8 +403,13 @@ async function runStats(
     effectiveEndDate &&
     effectiveStartDate.startTimestamp > effectiveEndDate.endTimestamp
   ) {
+    if (parsedOptionStart) {
+      throw new Error(
+        `end-date (${effectiveEndDate.normalized}) cannot be before start-date (${effectiveStartDate.normalized}).`,
+      );
+    }
     throw new Error(
-      `end-date (${effectiveEndDate.normalized}) is before start-date (${effectiveStartDate.normalized}). Pass start-date or all-time:true to query an earlier range.`,
+      `end-date (${effectiveEndDate.normalized}) is before this channel's configured start-date (${effectiveStartDate.normalized}). Pass an earlier start-date (e.g. 2025-05-01) to query an earlier range.`,
     );
   }
 
