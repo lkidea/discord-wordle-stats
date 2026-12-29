@@ -88,12 +88,61 @@ await db.createIndex({ index: { fields: ['type', 'guildId', 'nickname'] } });
 await db.createIndex({ index: { fields: ['userId', 'type', 'guildId'] } });
 await db.createIndex({ index: { fields: ['type', 'guildId', 'channelId'] } });
 
-async function shutdown() {
+export async function closeDb(): Promise<void> {
   await db.close();
 }
 
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+const channelLocks = new Map<string, Promise<void>>();
+
+export async function withChannelLock<T>(
+  guildId: string,
+  channelId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = `${guildId}:${channelId}`;
+  const prev = channelLocks.get(key) ?? Promise.resolve();
+
+  let release: () => void = () => {};
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chain = prev.then(() => current);
+  channelLocks.set(key, chain);
+
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (channelLocks.get(key) === chain) {
+      channelLocks.delete(key);
+    }
+  }
+}
+
+function isConflictError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'status' in error &&
+    (error as { status?: unknown }).status === 409
+  );
+}
+
+async function retryOnConflict<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  /* eslint-disable no-await-in-loop */
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isConflictError(error) || attempt === maxAttempts) {
+        throw error;
+      }
+    }
+  }
+  /* eslint-enable no-await-in-loop */
+  throw new Error('Unexpected retry exhaustion');
+}
 
 function nicknameId(guildId: string, nickname: string): string {
   // encode nickname to be safe in _id
@@ -119,20 +168,22 @@ export async function addNickname(
   userId: string,
 ): Promise<void> {
   const id = nicknameId(guildId, nickname);
-  const existing = await db.get<NicknameDoc>(id).catch(() => {});
-  const baseDoc: PouchDB.Core.Document<NicknameDoc> = {
-    _id: id,
-    type: 'nickname',
-    guildId,
-    nickname,
-    userId,
-  };
-  if (existing) {
-    const doc: PouchDB.Core.ExistingDocument<NicknameDoc> = { ...baseDoc, _rev: existing._rev };
-    await db.put(doc, { force: true });
-  } else {
-    await db.put(baseDoc);
-  }
+  await retryOnConflict(async () => {
+    const existing = await db.get<NicknameDoc>(id).catch(() => {});
+    const baseDoc: PouchDB.Core.Document<NicknameDoc> = {
+      _id: id,
+      type: 'nickname',
+      guildId,
+      nickname,
+      userId,
+    };
+    if (existing) {
+      const doc: PouchDB.Core.ExistingDocument<NicknameDoc> = { ...baseDoc, _rev: existing._rev };
+      await db.put(doc);
+    } else {
+      await db.put(baseDoc);
+    }
+  });
 }
 
 export async function addNicknames(guildId: string, entries: NicknameEntry[]): Promise<void> {
@@ -155,7 +206,8 @@ export async function addNicknames(guildId: string, entries: NicknameEntry[]): P
 export async function getUserIdsFromNicknames(
   guildId: string,
   nicknames: string[],
-): Promise<Record<string, string>> {
+): Promise> {
+  if (nicknames.length === 0) return new Map();
   const res = await db.allDocs<NicknameDoc>({
     include_docs: true,
     keys: nicknames.map((nickname) => nicknameId(guildId, nickname)),
@@ -164,7 +216,7 @@ export async function getUserIdsFromNicknames(
   const docs = res.rows
     .map((row) => ('doc' in row ? row.doc : undefined))
     .filter((doc): doc is PouchDB.Core.ExistingDocument<NicknameDoc> => !!doc);
-  return Object.fromEntries(docs.map((doc) => [doc.nickname, doc.userId]));
+  return new Map(docs.map((doc) => [doc.nickname, doc.userId]));
 }
 
 export async function getAllUserNicknames(
@@ -226,13 +278,48 @@ export async function removeNickname(guildId: string, nickname: string): Promise
 
 export async function addResults(results: Omit<ResultDoc, 'type'>[]): Promise<void> {
   if (results.length === 0) return;
-  await db.bulkDocs(
-    results.map((result) => {
-      const id = `result:${result.guildId}:${result.channelId}:${result.messageId}`;
-      const doc: PouchDB.Core.Document<ResultDoc> = { _id: id, type: 'result', ...result };
-      return doc;
-    }),
-  );
+
+  const byId = new Map<string, Omit<ResultDoc, 'type'>>();
+  for (const result of results) {
+    const id = `result:${result.guildId}:${result.channelId}:${result.messageId}`;
+    byId.set(id, result);
+  }
+
+  const keys = [...byId.keys()];
+  const existing = await db.allDocs<ResultDoc>({
+    include_docs: true,
+    keys,
+  });
+
+  const revById = new Map<string, string>();
+  for (const row of existing.rows) {
+    if ('doc' in row && row.doc) {
+      revById.set(row.doc._id, row.doc._rev);
+    }
+  }
+
+  const docs: PouchDB.Core.PutDocument<ResultDoc>[] = [...byId.entries()].map(([id, result]) => {
+    const rev = revById.get(id);
+    if (rev) {
+      return {
+        _id: id,
+        _rev: rev,
+        type: 'result',
+        ...result,
+      };
+    }
+    return {
+      _id: id,
+      type: 'result',
+      ...result,
+    };
+  });
+
+  const writeResults = await db.bulkDocs(docs);
+  const errors = writeResults.filter((r) => 'error' in r && r.error);
+  if (errors.length > 0) {
+    logger.warn({ errors }, 'Some Wordle results failed to save');
+  }
 }
 
 export async function getLastMessageId(
@@ -254,20 +341,22 @@ export async function setLastMessageId(
   messageId: string,
 ): Promise<void> {
   const id = lastMessageId(guildId, channelId);
-  const existing = await db.get<LastMessageDoc>(id).catch(() => {});
-  const baseDoc: PouchDB.Core.Document<LastMessageDoc> = {
-    _id: id,
-    type: 'lastMessage',
-    guildId,
-    channelId,
-    messageId,
-  };
-  if (existing) {
-    const doc: PouchDB.Core.ExistingDocument<LastMessageDoc> = { ...baseDoc, _rev: existing._rev };
-    await db.put(doc, { force: true });
-  } else {
-    await db.put(baseDoc);
-  }
+  await retryOnConflict(async () => {
+    const existing = await db.get<LastMessageDoc>(id).catch(() => {});
+    const baseDoc: PouchDB.Core.Document<LastMessageDoc> = {
+      _id: id,
+      type: 'lastMessage',
+      guildId,
+      channelId,
+      messageId,
+    };
+    if (existing) {
+      const doc: PouchDB.Core.ExistingDocument<LastMessageDoc> = { ...baseDoc, _rev: existing._rev };
+      await db.put(doc);
+    } else {
+      await db.put(baseDoc);
+    }
+  });
 }
 
 export async function getResults(guildId: string, channelId: string): Promise<ResultDoc[]> {
@@ -284,21 +373,23 @@ export async function getResults(guildId: string, channelId: string): Promise<Re
 
 export async function setLatestStatSummary(doc: Omit<StatSummaryDoc, 'type'>): Promise<void> {
   const id = statSummaryId(doc.guildId, doc.channelId);
-  const existing = await db.get<StatSummaryDoc>(id).catch(() => {});
-  const baseDoc: PouchDB.Core.Document<StatSummaryDoc> = {
-    _id: id,
-    type: 'statSummary',
-    ...doc,
-  };
-  if (existing) {
-    const revDoc: PouchDB.Core.ExistingDocument<StatSummaryDoc> = {
-      ...baseDoc,
-      _rev: existing._rev,
+  await retryOnConflict(async () => {
+    const existing = await db.get<StatSummaryDoc>(id).catch(() => {});
+    const baseDoc: PouchDB.Core.Document<StatSummaryDoc> = {
+      _id: id,
+      type: 'statSummary',
+      ...doc,
     };
-    await db.put(revDoc, { force: true });
-  } else {
-    await db.put(baseDoc);
-  }
+    if (existing) {
+      const revDoc: PouchDB.Core.ExistingDocument<StatSummaryDoc> = {
+        ...baseDoc,
+        _rev: existing._rev,
+      };
+      await db.put(revDoc);
+    } else {
+      await db.put(baseDoc);
+    }
+  });
 }
 
 export async function getLatestStatSummary(
@@ -319,13 +410,16 @@ export async function deleteLatestStatSummary(
   channelId: string,
 ): Promise<boolean> {
   const id = statSummaryId(guildId, channelId);
-  try {
-    const doc = await db.get<StatSummaryDoc>(id);
-    await db.remove(doc);
-    return true;
-  } catch {
-    return false;
-  }
+  return retryOnConflict(async () => {
+    try {
+      const doc = await db.get<StatSummaryDoc>(id);
+      await db.remove(doc);
+      return true;
+    } catch (error) {
+      if (isConflictError(error)) throw error;
+      return false;
+    }
+  });
 }
 
 export async function clearChannelCache(
@@ -368,7 +462,7 @@ export async function setChannelSettings(
   doc: Omit<ChannelSettingsDoc, 'type'> | PouchDB.Core.ExistingDocument<ChannelSettingsDoc>,
 ): Promise<void> {
   if ('_rev' in doc) {
-    await db.put(doc, { force: true });
+    await db.put(doc);
     return;
   }
   const id = channelSettingsId(doc.guildId, doc.channelId);
