@@ -587,12 +587,17 @@ async function runStats(
     content: firstChunk ?? 'No stats available.',
   });
 
+  const replyChannel = interaction.channel;
   /* eslint-disable no-await-in-loop */
   for (const chunk of followUpChunks) {
-    await interaction.followUp({
-      content: chunk,
-      flags: isDev ? MessageFlags.Ephemeral : undefined,
-    });
+    if (!isDev && replyChannel instanceof TextChannel && canSendMessage(replyChannel)) {
+      await replyChannel.send({ content: chunk });
+    } else {
+      await interaction.followUp({
+        content: chunk,
+        flags: isDev ? MessageFlags.Ephemeral : undefined,
+      });
+    }
   }
   /* eslint-enable no-await-in-loop */
 }
