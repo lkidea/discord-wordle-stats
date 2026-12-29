@@ -74,6 +74,7 @@ export interface ChannelSettingsDoc {
   failScore?: number;
   sortMode?: SortMode;
   minPlays?: number;
+  startDate?: string;
   playerBlocklist?: string[];
 }
 
@@ -161,7 +162,7 @@ export async function getUserIdsFromNicknames(
     limit: 5000,
   });
   const docs = res.rows
-    .map((row) => 'doc' in row && row.doc)
+    .map((row) => ('doc' in row ? row.doc : undefined))
     .filter((doc): doc is PouchDB.Core.ExistingDocument<NicknameDoc> => !!doc);
   return Object.fromEntries(docs.map((doc) => [doc.nickname, doc.userId]));
 }
@@ -246,6 +247,7 @@ export async function getLastMessageId(
     return undefined;
   }
 }
+
 export async function setLastMessageId(
   guildId: string,
   channelId: string,
@@ -310,6 +312,53 @@ export async function getLatestStatSummary(
   } catch {
     return undefined;
   }
+}
+
+export async function deleteLatestStatSummary(
+  guildId: string,
+  channelId: string,
+): Promise<boolean> {
+  const id = statSummaryId(guildId, channelId);
+  try {
+    const doc = await db.get<StatSummaryDoc>(id);
+    await db.remove(doc);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function clearChannelCache(
+  guildId: string,
+  channelId: string,
+): Promise<{ deletedResultsCount: number }> {
+  const prefix = `result:${guildId}:${channelId}:`;
+  const res = await db.allDocs<ResultDoc>({
+    include_docs: true,
+    startkey: prefix,
+    endkey: `${prefix}\uFFFF`,
+  });
+
+  const docsToDelete = res.rows
+    .map((row) => ('doc' in row ? row.doc : undefined))
+    .filter((doc): doc is PouchDB.Core.ExistingDocument<ResultDoc> => !!doc)
+    .map((doc) => ({ ...doc, _deleted: true }));
+
+  if (docsToDelete.length > 0) {
+    await db.bulkDocs<ResultDoc>(docsToDelete);
+  }
+
+  const lastMsgId = lastMessageId(guildId, channelId);
+  try {
+    const lastMsgDoc = await db.get<LastMessageDoc>(lastMsgId);
+    await db.remove(lastMsgDoc);
+  } catch {
+    // No lastMessage document exists yet
+  }
+
+  await deleteLatestStatSummary(guildId, channelId);
+
+  return { deletedResultsCount: docsToDelete.length };
 }
 
 /**
