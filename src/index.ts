@@ -3,13 +3,12 @@ import { Client, Events, GatewayIntentBits, MessageFlags } from 'discord.js';
 
 import {
   deployCommands,
-  inviteCommand,
   nicknameCommand,
   settingsCommand,
   statsCommand,
+  statsTop10Command,
 } from './commands.ts';
 import { botToken } from './config.ts';
-import { handleInvite } from './handlers/invite.ts';
 import {
   handleAddNickname,
   handleListNicknames,
@@ -17,11 +16,12 @@ import {
 } from './handlers/nickname.ts';
 import {
   handleBlocklist,
+  handleClearCache,
   handleSetSettings,
   handleShowSettings,
   handleUnsetSettings,
 } from './handlers/settings.ts';
-import { handleResultsMessageCreated, handleStats } from './handlers/stats.ts';
+import { handleResultsMessageCreated, handleStats, handleStatsTop10 } from './handlers/stats.ts';
 import { canSendMessage, generateInviteUrl, isScoreSummaryMessage } from './handlers/utils.ts';
 import { baseLogger } from './logger.ts';
 
@@ -80,6 +80,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isChatInputCommand()) {
     if (interaction.commandName === statsCommand.name) {
       await handlerWrap(handleStats, interaction);
+    } else if (interaction.commandName === statsTop10Command.name) {
+      await handlerWrap(handleStatsTop10, interaction);
     } else if (interaction.commandName === nicknameCommand.name) {
       const sub = interaction.options.getSubcommand();
       if (sub === 'add') await handlerWrap(handleAddNickname, interaction);
@@ -88,12 +90,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
     } else if (interaction.commandName === settingsCommand.name) {
       const group = interaction.options.getSubcommandGroup();
       const sub = interaction.options.getSubcommand();
-      if (sub === 'show') await handlerWrap(handleShowSettings, interaction);
-      else if (sub === 'set') await handlerWrap(handleSetSettings, interaction);
-      else if (group === 'unset') await handlerWrap(handleUnsetSettings, interaction);
+      if (group === 'unset') await handlerWrap(handleUnsetSettings, interaction);
       else if (group === 'blocklist') await handlerWrap(handleBlocklist, interaction);
-    } else if (interaction.commandName === inviteCommand.name) {
-      await handlerWrap(handleInvite, interaction);
+      else if (sub === 'show') await handlerWrap(handleShowSettings, interaction);
+      else if (sub === 'set') await handlerWrap(handleSetSettings, interaction);
+      else if (sub === 'clear-cache') await handlerWrap(handleClearCache, interaction);
     }
   }
 });
