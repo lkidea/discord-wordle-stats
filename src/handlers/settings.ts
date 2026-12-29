@@ -1,7 +1,12 @@
 import { MessageFlags, userMention } from 'discord.js';
 
-import { getChannelSettings, removeNickname, setChannelSettings } from '../data.ts';
-import { assertModerator } from './utils.ts';
+import {
+  clearChannelCache,
+  deleteLatestStatSummary,
+  getChannelSettings,
+  setChannelSettings,
+} from '../data.ts';
+import { assertModerator, parseUtcDate } from './utils.ts';
 
 import type { ChatInputCommandInteraction } from 'discord.js';
 import type { Logger } from 'pino';
@@ -25,6 +30,7 @@ export async function handleShowSettings(
     `- Fail score: ${settings?.failScore ?? 'unset'}`,
     `- Sort mode: ${settings?.sortMode ?? 'unset'}`,
     `- Minimum plays: ${settings?.minPlays ?? 'unset'}`,
+    `- Start date (UTC): ${settings?.startDate ?? 'unset'}`,
     '### Blocked players:',
   ];
 
@@ -46,31 +52,6 @@ export async function handleShowSettings(
   });
 }
 
-export async function handleRemoveNickname(
-  interaction: ChatInputCommandInteraction<'cached' | 'raw'>,
-  logger: Logger,
-): Promise<void> {
-  const { guildId } = interaction;
-
-  assertModerator(interaction);
-
-  const nickname = interaction.options.getString('nickname', true);
-
-  logger.info({ nickname }, 'Removing nickname');
-  const removed = await removeNickname(guildId, nickname);
-  if (removed) {
-    await interaction.reply({
-      content: `Removed nickname "${nickname}".`,
-      flags: MessageFlags.Ephemeral,
-    });
-  } else {
-    await interaction.reply({
-      content: `Nickname "${nickname}" not found.`,
-      flags: MessageFlags.Ephemeral,
-    });
-  }
-}
-
 export async function handleSetSettings(
   interaction: ChatInputCommandInteraction<'cached' | 'raw'>,
   logger: Logger,
@@ -80,10 +61,18 @@ export async function handleSetSettings(
   assertModerator(interaction);
 
   const failScore = interaction.options.getInteger('fail-score', false) ?? undefined;
-  const sortMode = (interaction.options.getString('sort-mode', false) as SortMode) ?? undefined;
+  const sortMode = (interaction.options.getString('sort-mode', false) as SortMode | null) ?? undefined;
   const minPlays = interaction.options.getInteger('min-plays', false) ?? undefined;
+  const rawStartDate = interaction.options.getString('start-date', false) ?? undefined;
+  const startDate =
+    rawStartDate === undefined ? undefined : parseUtcDate(rawStartDate, 'start-date').normalized;
 
-  if (failScore === undefined && sortMode === undefined && minPlays === undefined) {
+  if (
+    failScore === undefined &&
+    sortMode === undefined &&
+    minPlays === undefined &&
+    startDate === undefined
+  ) {
     await interaction.reply({
       content: 'No settings provided to set.',
       flags: MessageFlags.Ephemeral,
@@ -100,12 +89,18 @@ export async function handleSetSettings(
   };
 
   // Don't overwrite existing settings with undefined values
-  if (failScore) newSettings.failScore = failScore;
-  if (sortMode) newSettings.sortMode = sortMode;
-  if (minPlays) newSettings.minPlays = minPlays;
+  if (failScore !== undefined) newSettings.failScore = failScore;
+  if (sortMode !== undefined) newSettings.sortMode = sortMode;
+  if (minPlays !== undefined) newSettings.minPlays = minPlays;
+  if (startDate !== undefined) newSettings.startDate = startDate;
 
   logger.info({ newSettings }, 'Setting channel settings');
   await setChannelSettings(newSettings);
+
+  if (startDate !== undefined && startDate !== oldSettings?.startDate) {
+    await deleteLatestStatSummary(guildId, channelId);
+  }
+
   await interaction.reply({
     content: 'Updated channel settings successfully.',
     flags: MessageFlags.Ephemeral,
@@ -138,6 +133,9 @@ export async function handleUnsetSettings(
     settings.sortMode = undefined;
   } else if (subCommand === 'min-plays') {
     settings.minPlays = undefined;
+  } else if (subCommand === 'start-date') {
+    settings.startDate = undefined;
+    await deleteLatestStatSummary(guildId, channelId);
   }
 
   logger.info({ settings }, 'Unsetting channel setting');
@@ -197,4 +195,22 @@ export async function handleBlocklist(
   logger.info({ newSettings }, 'Updating user blocklist');
   await setChannelSettings(newSettings);
   await interaction.reply({ content: replyContent, flags: MessageFlags.Ephemeral });
+}
+
+export async function handleClearCache(
+  interaction: ChatInputCommandInteraction<'cached' | 'raw'>,
+  logger: Logger,
+): Promise<void> {
+  const { guildId, channelId } = interaction;
+
+  assertModerator(interaction);
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  logger.info({ channelId }, 'Clearing channel cache');
+  const { deletedResultsCount } = await clearChannelCache(guildId, channelId);
+
+  await interaction.editReply({
+    content: `Cleared cache for this channel (removed ${deletedResultsCount} cached game result${deletedResultsCount === 1 ? '' : 's'}). Channel settings and linked nicknames were preserved.`,
+  });
 }
