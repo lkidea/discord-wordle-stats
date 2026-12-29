@@ -1,5 +1,12 @@
 import stdev from '@stdlib/stats-base-stdev';
-import { channelMention, MessageFlags, TextChannel, userMention } from 'discord.js';
+import {
+  channelMention,
+  GuildMember,
+  MessageFlags,
+  PermissionFlagsBits,
+  TextChannel,
+  userMention,
+} from 'discord.js';
 
 import { isDev, onlyCache } from '../config.ts';
 import {
@@ -13,6 +20,7 @@ import {
   getUserIdsFromNicknames,
   setLastMessageId,
   setLatestStatSummary,
+  withChannelLock,
 } from '../data.ts';
 import {
   assertTextChannel,
@@ -40,6 +48,8 @@ const DEFAULT_FAIL_SCORE = 7;
 const DEFAULT_MIN_PLAYS = 0;
 
 const DEFAULT_MIN_DATE_TIMESTAMP = Date.UTC(2025, 4, 1);
+
+const MEMBER_FETCH_CONCURRENCY = 5;
 
 export type SortMode = 'average' | 'confidence';
 
@@ -246,25 +256,34 @@ async function matchNicknames(
     return [];
   }
 
-  const matchResults = await Promise.all(
-    [...unmatchedNicknames].map(async (nickname) => {
-      // Try cached members first
-      let matchedMember = channel.members.find(
-        (member) => member.nickname === nickname || member.displayName === nickname,
-      );
-      if (matchedMember) return { newNicknameEntry: { nickname, userId: matchedMember.id } };
+  const unmatchedList = [...unmatchedNicknames];
+  const matchResults: Array<{ newNicknameEntry?: NicknameEntry; unresolvedNickname?: string }> = [];
 
-      // Then query guild members
-      const queryResults = await channel.guild.members.fetch({ query: nickname, limit: 1 });
-      matchedMember = queryResults.find(
-        (member) => member.nickname === nickname || member.displayName === nickname,
-      );
-      if (matchedMember) return { newNicknameEntry: { nickname, userId: matchedMember.id } };
+  /* eslint-disable no-await-in-loop */
+  for (let i = 0; i < unmatchedList.length; i += MEMBER_FETCH_CONCURRENCY) {
+    const batch = unmatchedList.slice(i, i + MEMBER_FETCH_CONCURRENCY);
+    const batchResults = await Promise.all(
+      batch.map(async (nickname) => {
+        // Try cached members first
+        let matchedMember = channel.members.find(
+          (member) => member.nickname === nickname || member.displayName === nickname,
+        );
+        if (matchedMember) return { newNicknameEntry: { nickname, userId: matchedMember.id } };
 
-      // No match found
-      return { unresolvedNickname: nickname };
-    }),
-  );
+        // Then query guild members
+        const queryResults = await channel.guild.members.fetch({ query: nickname, limit: 10 });
+        matchedMember = queryResults.find(
+          (member) => member.nickname === nickname || member.displayName === nickname,
+        );
+        if (matchedMember) return { newNicknameEntry: { nickname, userId: matchedMember.id } };
+
+        // No match found
+        return { unresolvedNickname: nickname };
+      }),
+    );
+    matchResults.push(...batchResults);
+  }
+  /* eslint-enable no-await-in-loop */
 
   const newNicknameEntries = matchResults
     .map((res) => res.newNicknameEntry)
@@ -295,9 +314,7 @@ async function calculateAverageScores(
     }
   }
 
-  const nicknameToUserId: Record<string, string> = await getUserIdsFromNicknames(guildId, [
-    ...unresolvedNicknames,
-  ]);
+  const nicknameToUserId = await getUserIdsFromNicknames(guildId, [...unresolvedNicknames]);
 
   for (const result of results) {
     for (const winner of result.winners) {
@@ -306,7 +323,7 @@ async function calculateAverageScores(
       if ('id' in winner) {
         userId = winner.id;
       } else if ('nickname' in winner) {
-        const resolvedUserId = nicknameToUserId[winner.nickname];
+        const resolvedUserId = nicknameToUserId.get(winner.nickname);
         isNickname = !resolvedUserId;
         userId = resolvedUserId ?? winner.nickname;
       }
@@ -328,6 +345,8 @@ async function calculateAverageScores(
     }
   }
 
+  const maxPossibleScore = Math.max(6, failScore);
+
   const userStats = tempUserStats
     .entries()
     .filter(([userId, v]) => v.count >= minPlays && !playerBlocklist.includes(userId))
@@ -337,7 +356,10 @@ async function calculateAverageScores(
       if (Number.isNaN(scoreStdev)) {
         scoreStdev = 2; // Realistic fallback for Wordle, can be fine-tuned.
       }
-      const upperBound = Math.min(average + 1.96 * (scoreStdev / Math.sqrt(v.count)), 7); // 95% upper bound. max 7
+      const upperBound = Math.min(
+        average + 1.96 * (scoreStdev / Math.sqrt(v.count)),
+        maxPossibleScore,
+      ); // 95% upper bound
 
       return {
         sum: v.sum,
@@ -374,6 +396,16 @@ async function runStats(
 
   assertTextChannel(channel);
   const channelId = channel.id;
+
+  if (channelId !== interaction.channelId) {
+    const member =
+      interaction.member instanceof GuildMember
+        ? interaction.member
+        : await channel.guild.members.fetch(interaction.user.id);
+    if (!channel.permissionsFor(member).has(PermissionFlagsBits.ViewChannel)) {
+      throw new Error('You do not have permission to view that channel.');
+    }
+  }
 
   const ignoreCache = interaction.options.getBoolean('ignore-cache', false) ?? false;
   const allTime = interaction.options.getBoolean('all-time', false) ?? false;
@@ -427,24 +459,66 @@ async function runStats(
     flags: isDev ? MessageFlags.Ephemeral : undefined,
   });
 
-  await saveHistoricalResults({
-    logger,
-    ignoreCache,
-    fetchStartTimestamp: parsedOptionStart?.startTimestamp,
-    guildId,
-    channel,
-  });
+  const statsData = await withChannelLock(guildId, channelId, async () => {
+    await saveHistoricalResults({
+      logger,
+      ignoreCache,
+      fetchStartTimestamp: parsedOptionStart?.startTimestamp,
+      guildId,
+      channel,
+    });
 
-  const allResults = await getResults(guildId, channelId);
-  const results = filterResultsByDateRange(
-    allResults,
-    effectiveStartDate?.startTimestamp,
-    effectiveEndDate?.endTimestamp,
-  );
+    const allResults = await getResults(guildId, channelId);
+    const results = filterResultsByDateRange(
+      allResults,
+      effectiveStartDate?.startTimestamp,
+      effectiveEndDate?.endTimestamp,
+    );
+
+    if (results.length === 0) {
+      return undefined;
+    }
+
+    const latestResult = getLatestResult(results);
+    const unresolvedNicknames = onlyCache ? [] : await matchNicknames(results, guildId, channel);
+
+    logger.info({ resultsCount: results.length }, 'Calculating scores for leaderboard');
+    const userStats = await calculateAverageScores(
+      results,
+      guildId,
+      failScore,
+      minPlays,
+      playerBlocklist,
+    );
+
+    const hasTemporaryOverrides =
+      allTime ||
+      rawStartDate !== undefined ||
+      rawEndDate !== undefined ||
+      optionFailScore !== undefined ||
+      optionSortMode !== undefined ||
+      optionMinPlays !== undefined;
+
+    if (!hasTemporaryOverrides) {
+      await setLatestStatSummary({
+        guildId,
+        channelId,
+        userStats,
+        timestamp: latestResult.timestamp,
+        messageId: latestResult.messageId,
+      });
+    }
+
+    return {
+      resultsCount: results.length,
+      unresolvedNicknames,
+      userStats,
+    };
+  });
 
   const dateRangeLabel = formatDateRangeLabel(effectiveStartDate, effectiveEndDate);
 
-  if (results.length === 0) {
+  if (!statsData) {
     const rangeSuffix = dateRangeLabel ? ` (${dateRangeLabel})` : '';
     await interaction.editReply({
       content: `No Wordle results found in ${channelMention(channelId)}${rangeSuffix}.`,
@@ -452,36 +526,7 @@ async function runStats(
     return;
   }
 
-  const latestResult = getLatestResult(results);
-
-  const unresolvedNicknames = onlyCache ? [] : await matchNicknames(results, guildId, channel);
-
-  logger.info({ resultsCount: results.length }, 'Calculating scores for leaderboard');
-  const userStats = await calculateAverageScores(
-    results,
-    guildId,
-    failScore,
-    minPlays,
-    playerBlocklist,
-  );
-
-  const hasTemporaryOverrides =
-    allTime ||
-    rawStartDate !== undefined ||
-    rawEndDate !== undefined ||
-    optionFailScore !== undefined ||
-    optionSortMode !== undefined ||
-    optionMinPlays !== undefined;
-
-  if (!hasTemporaryOverrides) {
-    await setLatestStatSummary({
-      guildId,
-      channelId,
-      userStats,
-      timestamp: latestResult.timestamp,
-      messageId: latestResult.messageId,
-    });
-  }
+  const { resultsCount, unresolvedNicknames, userStats } = statsData;
 
   const sortedUserStats = sortUserStats(userStats, sortMode);
   const displayedUserStats =
@@ -520,7 +565,7 @@ async function runStats(
   metaParts.push(`fails score as ${failScore}`);
 
   const contentLines = [
-    `-# ${titlePrefix} for ${results.length} game${results.length === 1 ? '' : 's'} in ${channelMention(channelId)} (${metaParts.join(', ')}). Sorted by ${sortDescription}.`,
+    `-# ${titlePrefix} for ${resultsCount} game${resultsCount === 1 ? '' : 's'} in ${channelMention(channelId)} (${metaParts.join(', ')}). Sorted by ${sortDescription}.`,
     ...(statsLines.length > 0 ? statsLines : ['No players match the current filters.']),
   ];
 
@@ -530,9 +575,9 @@ async function runStats(
     );
   }
 
-  if (!canSendMessage(interaction.channel)) {
+  if (!canSendMessage(channel)) {
     contentLines.push(
-      `-# btw, this bot can reply to the daily results when the ranks change if it has the Send Messages permission.`,
+      `-# btw, this bot can reply to the daily results when the ranks change if it has the Send Messages and Read Message History permissions in ${channelMention(channelId)}.`,
     );
   }
 
@@ -576,140 +621,141 @@ export async function handleResultsMessageCreated(
     logger.warn({ channelType: channel.type }, 'Invalid channel type, must be text channel');
     return;
   }
-  const prevStatSummary = await getLatestStatSummary(guildId, channelId);
-  await saveHistoricalResults({
-    ignoreCache: false,
-    logger,
-    guildId,
-    channel,
-  });
 
-  const channelSettings = await getChannelSettings(guildId, channelId);
-  const startTimestamp = channelSettings?.startDate
-    ? parseUtcDate(channelSettings.startDate, 'start-date').startTimestamp
-    : undefined;
+  const replyContent = await withChannelLock(guildId, channelId, async () => {
+    const prevStatSummary = await getLatestStatSummary(guildId, channelId);
+    await saveHistoricalResults({
+      ignoreCache: false,
+      logger,
+      guildId,
+      channel,
+    });
 
-  const allResults = await getResults(guildId, channelId);
-  const results = filterResultsByDateRange(allResults, startTimestamp);
+    const channelSettings = await getChannelSettings(guildId, channelId);
+    const startTimestamp = channelSettings?.startDate
+      ? parseUtcDate(channelSettings.startDate, 'start-date').startTimestamp
+      : undefined;
 
-  if (results.length === 0) {
-    logger.info('No results within configured start-date, skipping ranking change');
-    return;
-  }
+    const allResults = await getResults(guildId, channelId);
+    const results = filterResultsByDateRange(allResults, startTimestamp);
 
-  const latestResult = getLatestResult(results);
-
-  await matchNicknames(results, guildId, channel);
-
-  const failScore = channelSettings?.failScore ?? DEFAULT_FAIL_SCORE;
-  const sortMode: SortMode = channelSettings?.sortMode ?? 'confidence';
-  const minPlays = channelSettings?.minPlays ?? DEFAULT_MIN_PLAYS;
-  const playerBlocklist = channelSettings?.playerBlocklist ?? [];
-
-  logger.info({ resultsCount: results.length }, 'Calculating scores for ranking change');
-  const newUserStats = await calculateAverageScores(
-    results,
-    guildId,
-    failScore,
-    minPlays,
-    playerBlocklist,
-  );
-
-  await setLatestStatSummary({
-    guildId,
-    channelId,
-    userStats: newUserStats,
-    timestamp: latestResult.timestamp,
-    messageId: latestResult.messageId,
-  });
-
-  if (!prevStatSummary) {
-    logger.warn('No previous user stats to compare against');
-    return;
-  }
-  const prevUserStats = prevStatSummary.userStats;
-
-  if (prevStatSummary.messageId === latestResult.messageId) {
-    logger.warn('Comparing the same results message, skipping');
-    return;
-  }
-
-  const prevSortedUserStats = sortUserStats(prevUserStats, sortMode);
-  const newSortedUserStats = sortUserStats(newUserStats, sortMode);
-
-  const prevUserRank = new Map<string, number>();
-  for (const [index, userStat] of prevSortedUserStats.entries()) {
-    prevUserRank.set(userStat.userIdOrNickname, index + 1);
-  }
-
-  interface RankChange {
-    userIdOrNickname: string;
-    isNickname: boolean;
-    newRank: number;
-    oldRank?: number;
-    diff?: number;
-  }
-  const rankChanges: RankChange[] = [];
-  for (const [index, userStat] of newSortedUserStats.entries()) {
-    const oldRank = prevUserRank.get(userStat.userIdOrNickname);
-    const newRank = index + 1;
-    if (oldRank !== newRank) {
-      const diff = oldRank === undefined ? oldRank : newRank - oldRank;
-      rankChanges.push({
-        userIdOrNickname: userStat.userIdOrNickname,
-        newRank,
-        oldRank,
-        diff,
-        isNickname: userStat.isNickname,
-      });
+    if (results.length === 0) {
+      logger.info('No results within configured start-date, skipping ranking change');
+      return undefined;
     }
-  }
 
-  if (rankChanges.length === 0) {
-    logger.debug('No rank changes detected, skipping message');
+    const latestResult = getLatestResult(results);
+
+    await matchNicknames(results, guildId, channel);
+
+    const failScore = channelSettings?.failScore ?? DEFAULT_FAIL_SCORE;
+    const sortMode: SortMode = channelSettings?.sortMode ?? 'confidence';
+    const minPlays = channelSettings?.minPlays ?? DEFAULT_MIN_PLAYS;
+    const playerBlocklist = channelSettings?.playerBlocklist ?? [];
+
+    logger.info({ resultsCount: results.length }, 'Calculating scores for ranking change');
+    const newUserStats = await calculateAverageScores(
+      results,
+      guildId,
+      failScore,
+      minPlays,
+      playerBlocklist,
+    );
+
+    await setLatestStatSummary({
+      guildId,
+      channelId,
+      userStats: newUserStats,
+      timestamp: latestResult.timestamp,
+      messageId: latestResult.messageId,
+    });
+
+    if (!prevStatSummary) {
+      logger.warn('No previous user stats to compare against');
+      return undefined;
+    }
+    const prevUserStats = prevStatSummary.userStats;
+
+    if (prevStatSummary.messageId === latestResult.messageId) {
+      logger.warn('Comparing the same results message, skipping');
+      return undefined;
+    }
+
+    const prevSortedUserStats = sortUserStats(prevUserStats, sortMode);
+    const newSortedUserStats = sortUserStats(newUserStats, sortMode);
+
+    const prevUserRank = new Map<string, number>();
+    for (const [index, userStat] of prevSortedUserStats.entries()) {
+      prevUserRank.set(userStat.userIdOrNickname, index + 1);
+    }
+
+    interface RankChange {
+      userIdOrNickname: string;
+      isNickname: boolean;
+      newRank: number;
+      oldRank?: number;
+      diff?: number;
+    }
+    const rankChanges: RankChange[] = [];
+    for (const [index, userStat] of newSortedUserStats.entries()) {
+      const oldRank = prevUserRank.get(userStat.userIdOrNickname);
+      const newRank = index + 1;
+      if (oldRank !== newRank) {
+        const diff = oldRank === undefined ? oldRank : newRank - oldRank;
+        rankChanges.push({
+          userIdOrNickname: userStat.userIdOrNickname,
+          newRank,
+          oldRank,
+          diff,
+          isNickname: userStat.isNickname,
+        });
+      }
+    }
+
+    if (rankChanges.length === 0) {
+      logger.debug('No rank changes detected, skipping message');
+      return undefined;
+    }
+
+    const sortedRankChanges = rankChanges.toSorted(
+      (a, b) => (a.diff ?? 0) - (b.diff ?? 0) || a.newRank - b.newRank,
+    );
+
+    const statsLines = sortedRankChanges.map((rankChange) => {
+      let diffChange: string;
+      if (!rankChange.diff) {
+        diffChange = '🆕';
+      } else if (rankChange.diff < 0) {
+        // if diff is negative, the user moved up the rankings (5 -> 4)
+        diffChange = `🔼 +${(rankChange.diff * -1).toFixed(0)}`;
+      } else {
+        // if diff is positive, the user moved down the rankings (1 -> 2)
+        diffChange = `🔻 -${rankChange.diff.toFixed(0)}`;
+      }
+      const idDisplay = rankChange.isNickname
+        ? rankChange.userIdOrNickname
+        : userMention(rankChange.userIdOrNickname);
+      const rankBeforeAfter =
+        rankChange.oldRank === undefined
+          ? `? ➡️ #${rankChange.newRank}`
+          : `#${rankChange.oldRank} to #${rankChange.newRank}`;
+      return `${diffChange} ${idDisplay} (${rankBeforeAfter})`;
+    });
+
+    const contentLines = [`## Ranking order changed!`, ...statsLines];
+
+    // truncate to fit within Discord message limit
+    while (contentLines.join('\n').length > 2000) {
+      contentLines.pop();
+    }
+
+    return contentLines.join('\n');
+  });
+
+  if (!replyContent) {
     return;
-  }
-
-  const sortedRankChanges = rankChanges.toSorted((a, b) => {
-    let compareResult;
-    if (a.diff !== undefined && b.diff !== undefined) {
-      // sort low to high
-      compareResult = a.diff - b.diff;
-    }
-    // then sort by rank top ranks to bottom ranks
-    // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-    return compareResult || a.newRank - b.newRank;
-  });
-
-  const statsLines = sortedRankChanges.map((rankChange) => {
-    let diffChange: string;
-    if (!rankChange.diff) {
-      diffChange = '🆕';
-    } else if (rankChange.diff < 0) {
-      // if diff is negative, the user moved up the rankings (5 -> 4)
-      diffChange = `🔼 +${(rankChange.diff * -1).toFixed(0)}`;
-    } else {
-      // if diff is positive, the user moved down the rankings (1 -> 2)
-      diffChange = `🔻 -${rankChange.diff.toFixed(0)}`;
-    }
-    const idDisplay = rankChange.isNickname
-      ? rankChange.userIdOrNickname
-      : userMention(rankChange.userIdOrNickname);
-    const rankBeforeAfter =
-      rankChange.oldRank === undefined
-        ? `? ➡️ #${rankChange.newRank}`
-        : `#${rankChange.oldRank} to #${rankChange.newRank}`;
-    return `${diffChange} ${idDisplay} (${rankBeforeAfter})`;
-  });
-
-  const contentLines = [`## Ranking order changed!`, ...statsLines];
-
-  // truncate to fit within Discord message limit
-  while (contentLines.join('\n').length > 2000) {
-    contentLines.pop();
   }
 
   logger.debug('Replying to message');
-
-  msg.reply(contentLines.join('\n'));
+  await msg.reply(replyContent);
 }
