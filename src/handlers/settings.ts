@@ -5,6 +5,7 @@ import {
   deleteLatestStatSummary,
   getChannelSettings,
   setChannelSettings,
+  withChannelLock,
 } from '../data.ts';
 import { assertModerator, parseUtcDate } from './utils.ts';
 
@@ -61,7 +62,8 @@ export async function handleSetSettings(
   assertModerator(interaction);
 
   const failScore = interaction.options.getInteger('fail-score', false) ?? undefined;
-  const sortMode = (interaction.options.getString('sort-mode', false) as SortMode | null) ?? undefined;
+  const sortMode =
+    (interaction.options.getString('sort-mode', false) as SortMode | null) ?? undefined;
   const minPlays = interaction.options.getInteger('min-plays', false) ?? undefined;
   const rawStartDate = interaction.options.getString('start-date', false) ?? undefined;
   const startDate =
@@ -97,7 +99,12 @@ export async function handleSetSettings(
   logger.info({ newSettings }, 'Setting channel settings');
   await setChannelSettings(newSettings);
 
-  if (startDate !== undefined && startDate !== oldSettings?.startDate) {
+  const statsInvalidated =
+    (failScore !== undefined && failScore !== oldSettings?.failScore) ||
+    (minPlays !== undefined && minPlays !== oldSettings?.minPlays) ||
+    (startDate !== undefined && startDate !== oldSettings?.startDate);
+
+  if (statsInvalidated) {
     await deleteLatestStatSummary(guildId, channelId);
   }
 
@@ -127,19 +134,27 @@ export async function handleUnsetSettings(
     return;
   }
 
+  let statsInvalidated = false;
   if (subCommand === 'fail-score') {
+    statsInvalidated = settings.failScore !== undefined;
     settings.failScore = undefined;
   } else if (subCommand === 'sort-mode') {
     settings.sortMode = undefined;
   } else if (subCommand === 'min-plays') {
+    statsInvalidated = settings.minPlays !== undefined;
     settings.minPlays = undefined;
   } else if (subCommand === 'start-date') {
+    statsInvalidated = settings.startDate !== undefined;
     settings.startDate = undefined;
-    await deleteLatestStatSummary(guildId, channelId);
   }
 
   logger.info({ settings }, 'Unsetting channel setting');
   await setChannelSettings(settings);
+
+  if (statsInvalidated) {
+    await deleteLatestStatSummary(guildId, channelId);
+  }
+
   await interaction.reply({
     content: `Reset ${subCommand} setting to application default.`,
     flags: MessageFlags.Ephemeral,
@@ -194,6 +209,7 @@ export async function handleBlocklist(
   };
   logger.info({ newSettings }, 'Updating user blocklist');
   await setChannelSettings(newSettings);
+  await deleteLatestStatSummary(guildId, channelId);
   await interaction.reply({ content: replyContent, flags: MessageFlags.Ephemeral });
 }
 
@@ -208,7 +224,9 @@ export async function handleClearCache(
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   logger.info({ channelId }, 'Clearing channel cache');
-  const { deletedResultsCount } = await clearChannelCache(guildId, channelId);
+  const { deletedResultsCount } = await withChannelLock(guildId, channelId, () =>
+    clearChannelCache(guildId, channelId),
+  );
 
   await interaction.editReply({
     content: `Cleared cache for this channel (removed ${deletedResultsCount} cached game result${deletedResultsCount === 1 ? '' : 's'}). Channel settings and linked nicknames were preserved.`,
