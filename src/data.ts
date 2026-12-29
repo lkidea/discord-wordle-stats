@@ -203,10 +203,12 @@ export async function addNicknames(guildId: string, entries: NicknameEntry[]): P
   );
 }
 
+type NicknameMap = Map<string, string>;
+
 export async function getUserIdsFromNicknames(
   guildId: string,
   nicknames: string[],
-): Promise> {
+): Promise<NicknameMap> {
   if (nicknames.length === 0) return new Map();
   const res = await db.allDocs<NicknameDoc>({
     include_docs: true,
