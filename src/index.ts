@@ -9,6 +9,7 @@ import {
   statsTop10Command,
 } from './commands.ts';
 import { botToken } from './config.ts';
+import { closeDb } from './data.ts';
 import {
   handleAddNickname,
   handleListNicknames,
@@ -43,7 +44,11 @@ client.once(Events.ClientReady, async (readyClient) => {
   baseLogger.info({ nickname: readyClient.user.tag }, 'Client ready');
   const inviteUrl = generateInviteUrl(readyClient);
   baseLogger.info({ inviteUrl }, 'Invite URL');
-  await deployCommands(readyClient.user.id);
+  try {
+    await deployCommands(readyClient.user.id);
+  } catch (error) {
+    baseLogger.error({ error }, 'Error deploying commands');
+  }
 });
 
 async function handlerWrap(
@@ -63,15 +68,24 @@ async function handlerWrap(
     logger.error({ error }, 'Error handling interaction');
     const content =
       error instanceof Error ? error.message : 'There was an error while executing this command!';
-    if (interaction.deferred) {
-      await interaction.editReply({
-        content,
-      });
-    } else {
-      await interaction.reply({
-        content,
-        flags: MessageFlags.Ephemeral,
-      });
+    try {
+      if (interaction.replied) {
+        await interaction.followUp({
+          content,
+          flags: MessageFlags.Ephemeral,
+        });
+      } else if (interaction.deferred) {
+        await interaction.editReply({
+          content,
+        });
+      } else {
+        await interaction.reply({
+          content,
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+    } catch (replyError) {
+      logger.error({ error: replyError }, 'Failed to send error reply');
     }
   }
 }
@@ -116,12 +130,40 @@ client.on(Events.MessageCreate, async (msg) => {
     logger.trace('Ignoring non-score summary message');
     return;
   }
-  await handleResultsMessageCreated(msg, logger);
+  try {
+    await handleResultsMessageCreated(msg, logger);
+  } catch (error) {
+    logger.error({ error }, 'Error handling results message');
+  }
 });
 
 client.on(Events.Debug, (msg) => baseLogger.trace(msg));
 client.on(Events.Warn, (msg) => baseLogger.warn(msg));
 client.on(Events.Error, (error) => baseLogger.error(error));
+
+let isShuttingDown = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  baseLogger.info({ signal }, 'Shutting down');
+  try {
+    await client.destroy();
+    await closeDb();
+  } catch (error) {
+    baseLogger.error({ error }, 'Error during shutdown');
+  } finally {
+    // eslint-disable-next-line n/no-process-exit, unicorn/no-process-exit
+    process.exit(0);
+  }
+}
+
+process.on('SIGTERM', () => {
+  shutdown('SIGTERM').catch(() => {});
+});
+process.on('SIGINT', () => {
+  shutdown('SIGINT').catch(() => {});
+});
 
 // Log in to Discord with your client's token
 client.login(botToken);
