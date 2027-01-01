@@ -1,9 +1,6 @@
 import {
-  ContainerBuilder,
   OAuth2Scopes,
   PermissionFlagsBits,
-  SeparatorBuilder,
-  SeparatorSpacingSize,
   TextChannel,
   TextDisplayBuilder,
 } from 'discord.js';
@@ -22,8 +19,6 @@ import type {
 export const WORDLE_GREEN_ACCENT = 0x538d4e;
 export const WORDLE_GOLD_ACCENT = 0xb59f3b;
 export const MAX_COMPONENTS_V2_TEXT_LENGTH = 4000;
-
-const MAX_COMPONENTS_PER_CONTAINER = 39;
 
 export function assertModerator(interaction: ChatInputCommandInteraction): void {
   const MODERATOR_PERMISSIONS: PermissionResolvable[] = [
@@ -119,115 +114,61 @@ export interface MessageSection {
 
 export function buildContainerMessages(
   sections: MessageSection[],
-  accentColor?: number,
+  _accentColor?: number,
   maxChars = MAX_COMPONENTS_V2_TEXT_LENGTH,
-): ContainerBuilder[] {
-  interface Block {
-    sectionIndex: number;
-    dividerBefore: boolean;
-    lines: string[];
-  }
-
-  const containers: ContainerBuilder[] = [];
-  let currentBlocks: Block[] = [];
+): TextDisplayBuilder[] {
+  const displays: TextDisplayBuilder[] = [];
+  let currentLines: string[] = [];
   let currentCharCount = 0;
-  let currentComponentCount = 0;
 
   const flush = () => {
-    if (currentBlocks.length === 0) return;
-    const container = new ContainerBuilder();
-    if (accentColor !== undefined) {
-      container.setAccentColor(accentColor);
-    }
-    for (const [index, block] of currentBlocks.entries()) {
-      if (index > 0 && block.dividerBefore) {
-        container.addSeparatorComponents(
-          new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small),
-        );
-      }
-      container.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(block.lines.join('\n')),
-      );
-    }
-    containers.push(container);
-    currentBlocks = [];
+    if (currentLines.length === 0) return;
+    displays.push(new TextDisplayBuilder().setContent(currentLines.join('\n')));
+    currentLines = [];
     currentCharCount = 0;
-    currentComponentCount = 0;
   };
 
-  for (const [sectionIndex, section] of sections.entries()) {
+  const appendLine = (line: string) => {
+    const pieces: string[] = [];
+    if (line.length > maxChars) {
+      for (let i = 0; i < line.length; i += maxChars) {
+        pieces.push(line.slice(i, i + maxChars));
+      }
+    } else {
+      pieces.push(line);
+    }
+
+    for (const piece of pieces) {
+      const addedChars = currentLines.length === 0 ? piece.length : 1 + piece.length;
+      if (currentLines.length > 0 && currentCharCount + addedChars > maxChars) {
+        flush();
+      }
+      currentLines.push(piece);
+      currentCharCount += currentLines.length === 1 ? piece.length : 1 + piece.length;
+    }
+  };
+
+  for (const section of sections) {
     const nonEmptyLines = section.lines.filter((line) => line.length > 0);
     if (nonEmptyLines.length > 0) {
-      // Keep a section heading attached to at least its first item when starting on a non-empty card
-      if (currentBlocks.length > 0 && nonEmptyLines.length >= 2) {
+      // Keep a section heading attached to at least its first item
+      if (currentLines.length > 0 && nonEmptyLines.length >= 2) {
         const firstLine = nonEmptyLines[0] ?? '';
         const secondLine = nonEmptyLines[1] ?? '';
-        const minSectionChars = firstLine.length + 1 + secondLine.length;
-        const neededComponents = section.dividerBefore ? 2 : 1;
-        if (
-          minSectionChars <= maxChars &&
-          (currentCharCount + minSectionChars > maxChars ||
-            currentComponentCount + neededComponents > MAX_COMPONENTS_PER_CONTAINER)
-        ) {
+        const pairChars = firstLine.length + 1 + secondLine.length;
+        if (pairChars <= maxChars && currentCharCount + 1 + pairChars > maxChars) {
           flush();
         }
       }
 
-      for (const rawLine of nonEmptyLines) {
-        const pieces: string[] = [];
-        if (rawLine.length > maxChars) {
-          for (let i = 0; i < rawLine.length; i += maxChars) {
-            pieces.push(rawLine.slice(i, i + maxChars));
-          }
-        } else {
-          pieces.push(rawLine);
-        }
-
-        for (const piece of pieces) {
-          const lastBlock = currentBlocks.at(-1);
-          const isContinuingSection = lastBlock?.sectionIndex === sectionIndex;
-
-          if (isContinuingSection && lastBlock) {
-            const addedChars = 1 + piece.length;
-            if (currentCharCount + addedChars <= maxChars) {
-              lastBlock.lines.push(piece);
-              currentCharCount += addedChars;
-            } else {
-              flush();
-              currentBlocks.push({
-                sectionIndex,
-                dividerBefore: false,
-                lines: [piece],
-              });
-              currentCharCount = piece.length;
-              currentComponentCount = 1;
-            }
-          } else {
-            const needsDivider = currentBlocks.length > 0 && Boolean(section.dividerBefore);
-            const addedComponents = needsDivider ? 2 : 1;
-            if (
-              currentBlocks.length > 0 &&
-              (currentCharCount + piece.length > maxChars ||
-                currentComponentCount + addedComponents > MAX_COMPONENTS_PER_CONTAINER)
-            ) {
-              flush();
-            }
-            const dividerAfterFlush = currentBlocks.length > 0 && Boolean(section.dividerBefore);
-            currentBlocks.push({
-              sectionIndex,
-              dividerBefore: dividerAfterFlush,
-              lines: [piece],
-            });
-            currentCharCount += piece.length;
-            currentComponentCount += dividerAfterFlush ? 2 : 1;
-          }
-        }
+      for (const line of nonEmptyLines) {
+        appendLine(line);
       }
     }
   }
 
   flush();
-  return containers;
+  return displays;
 }
 
 const NEGATIVE_NICKNAME_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
