@@ -7,7 +7,13 @@ import {
   setChannelSettings,
   withChannelLock,
 } from '../data.ts';
-import { assertModerator, parseUtcDate } from './utils.ts';
+import {
+  assertModerator,
+  buildContainerMessages,
+  clearNegativeNicknameCache,
+  parseUtcDate,
+  WORDLE_GREEN_ACCENT,
+} from './utils.ts';
 
 import type { ChatInputCommandInteraction } from 'discord.js';
 import type { Logger } from 'pino';
@@ -26,31 +32,45 @@ export async function handleShowSettings(
 
   const settings = await getChannelSettings(guildId, channelId);
 
-  const contentLines: string[] = [
+  const settingsLines: string[] = [
     '### Current settings for this channel:',
     `- Fail score: ${settings?.failScore ?? 'unset'}`,
     `- Sort mode: ${settings?.sortMode ?? 'unset'}`,
     `- Minimum plays: ${settings?.minPlays ?? 'unset'}`,
     `- Start date (UTC): ${settings?.startDate ?? 'unset'}`,
-    '### Blocked players:',
   ];
 
+  const blockedLines: string[] = ['### Blocked players:'];
   if (settings?.playerBlocklist?.length) {
     for (const userId of settings.playerBlocklist) {
-      contentLines.push(`- ${userMention(userId)}`);
-      if (contentLines.join('\n').length > 2000) {
-        contentLines.pop();
-        break;
-      }
+      blockedLines.push(`- ${userMention(userId)}`);
     }
   } else {
-    contentLines.push('- none');
+    blockedLines.push('- none');
+  }
+
+  const [firstContainer, ...overflowContainers] = buildContainerMessages(
+    [{ lines: settingsLines }, { lines: blockedLines, dividerBefore: true }],
+    WORDLE_GREEN_ACCENT,
+  );
+
+  if (!firstContainer) {
+    throw new Error('No settings content to display.');
   }
 
   await interaction.reply({
-    content: contentLines.join('\n'),
-    flags: MessageFlags.Ephemeral,
+    components: [firstContainer],
+    flags: [MessageFlags.IsComponentsV2, MessageFlags.Ephemeral],
   });
+
+  /* eslint-disable no-await-in-loop */
+  for (const container of overflowContainers) {
+    await interaction.followUp({
+      components: [container],
+      flags: [MessageFlags.IsComponentsV2, MessageFlags.Ephemeral],
+    });
+  }
+  /* eslint-enable no-await-in-loop */
 }
 
 export async function handleSetSettings(
@@ -82,35 +102,38 @@ export async function handleSetSettings(
     return;
   }
 
-  const oldSettings = await getChannelSettings(guildId, channelId);
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  const newSettings = {
-    ...oldSettings,
-    guildId,
-    channelId,
-  };
+  await withChannelLock(guildId, channelId, async () => {
+    const oldSettings = await getChannelSettings(guildId, channelId);
 
-  // Don't overwrite existing settings with undefined values
-  if (failScore !== undefined) newSettings.failScore = failScore;
-  if (sortMode !== undefined) newSettings.sortMode = sortMode;
-  if (minPlays !== undefined) newSettings.minPlays = minPlays;
-  if (startDate !== undefined) newSettings.startDate = startDate;
+    const newSettings = {
+      ...oldSettings,
+      guildId,
+      channelId,
+    };
 
-  logger.info({ newSettings }, 'Setting channel settings');
-  await setChannelSettings(newSettings);
+    // Don't overwrite existing settings with undefined values
+    if (failScore !== undefined) newSettings.failScore = failScore;
+    if (sortMode !== undefined) newSettings.sortMode = sortMode;
+    if (minPlays !== undefined) newSettings.minPlays = minPlays;
+    if (startDate !== undefined) newSettings.startDate = startDate;
 
-  const statsInvalidated =
-    (failScore !== undefined && failScore !== oldSettings?.failScore) ||
-    (minPlays !== undefined && minPlays !== oldSettings?.minPlays) ||
-    (startDate !== undefined && startDate !== oldSettings?.startDate);
+    logger.info({ newSettings }, 'Setting channel settings');
+    await setChannelSettings(newSettings);
 
-  if (statsInvalidated) {
-    await deleteLatestStatSummary(guildId, channelId);
-  }
+    const statsInvalidated =
+      (failScore !== undefined && failScore !== oldSettings?.failScore) ||
+      (minPlays !== undefined && minPlays !== oldSettings?.minPlays) ||
+      (startDate !== undefined && startDate !== oldSettings?.startDate);
 
-  await interaction.reply({
+    if (statsInvalidated) {
+      await deleteLatestStatSummary(guildId, channelId);
+    }
+  });
+
+  await interaction.editReply({
     content: 'Updated channel settings successfully.',
-    flags: MessageFlags.Ephemeral,
   });
 }
 
@@ -124,40 +147,41 @@ export async function handleUnsetSettings(
 
   const subCommand = interaction.options.getSubcommand();
 
-  const settings = await getChannelSettings(guildId, channelId);
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  if (!settings) {
-    await interaction.reply({
-      content: 'No settings are set for this channel.',
-      flags: MessageFlags.Ephemeral,
-    });
-    return;
-  }
+  const replyContent = await withChannelLock(guildId, channelId, async () => {
+    const settings = await getChannelSettings(guildId, channelId);
 
-  let statsInvalidated = false;
-  if (subCommand === 'fail-score') {
-    statsInvalidated = settings.failScore !== undefined;
-    settings.failScore = undefined;
-  } else if (subCommand === 'sort-mode') {
-    settings.sortMode = undefined;
-  } else if (subCommand === 'min-plays') {
-    statsInvalidated = settings.minPlays !== undefined;
-    settings.minPlays = undefined;
-  } else if (subCommand === 'start-date') {
-    statsInvalidated = settings.startDate !== undefined;
-    settings.startDate = undefined;
-  }
+    if (!settings) {
+      return 'No settings are set for this channel.';
+    }
 
-  logger.info({ settings }, 'Unsetting channel setting');
-  await setChannelSettings(settings);
+    let statsInvalidated = false;
+    if (subCommand === 'fail-score') {
+      statsInvalidated = settings.failScore !== undefined;
+      settings.failScore = undefined;
+    } else if (subCommand === 'sort-mode') {
+      settings.sortMode = undefined;
+    } else if (subCommand === 'min-plays') {
+      statsInvalidated = settings.minPlays !== undefined;
+      settings.minPlays = undefined;
+    } else if (subCommand === 'start-date') {
+      statsInvalidated = settings.startDate !== undefined;
+      settings.startDate = undefined;
+    }
 
-  if (statsInvalidated) {
-    await deleteLatestStatSummary(guildId, channelId);
-  }
+    logger.info({ settings }, 'Unsetting channel setting');
+    await setChannelSettings(settings);
 
-  await interaction.reply({
-    content: `Reset ${subCommand} setting to application default.`,
-    flags: MessageFlags.Ephemeral,
+    if (statsInvalidated) {
+      await deleteLatestStatSummary(guildId, channelId);
+    }
+
+    return `Reset ${subCommand} setting to application default.`;
+  });
+
+  await interaction.editReply({
+    content: replyContent,
   });
 }
 
@@ -170,47 +194,43 @@ export async function handleBlocklist(
   assertModerator(interaction);
 
   const subCommand = interaction.options.getSubcommand();
-
-  const oldSettings = await getChannelSettings(guildId, channelId);
-
   const user = interaction.options.getUser('user', true);
 
-  let playerBlocklist = oldSettings?.playerBlocklist ?? [];
-  let replyContent = '';
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  if (subCommand === 'add') {
-    if (playerBlocklist.includes(user.id)) {
-      await interaction.reply({
-        content: `${userMention(user.id)} is already in the blocklist.`,
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
-    playerBlocklist.push(user.id);
-    replyContent = `${userMention(user.id)} has been added to the blocklist.`;
-  } else if (subCommand === 'remove') {
-    const oldLength = playerBlocklist.length;
-    playerBlocklist = playerBlocklist.filter((id) => id !== user.id);
-    if (playerBlocklist.length === oldLength) {
-      await interaction.reply({
-        content: `${userMention(user.id)} is not in the blocklist.`,
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
-    replyContent = `${userMention(user.id)} has been removed from the blocklist.`;
-  }
+  const replyContent = await withChannelLock(guildId, channelId, async () => {
+    const oldSettings = await getChannelSettings(guildId, channelId);
+    let playerBlocklist = [...(oldSettings?.playerBlocklist ?? [])];
 
-  const newSettings = {
-    ...oldSettings,
-    guildId,
-    channelId,
-    playerBlocklist,
-  };
-  logger.info({ newSettings }, 'Updating user blocklist');
-  await setChannelSettings(newSettings);
-  await deleteLatestStatSummary(guildId, channelId);
-  await interaction.reply({ content: replyContent, flags: MessageFlags.Ephemeral });
+    if (subCommand === 'add') {
+      if (playerBlocklist.includes(user.id)) {
+        return `${userMention(user.id)} is already in the blocklist.`;
+      }
+      playerBlocklist.push(user.id);
+    } else if (subCommand === 'remove') {
+      const oldLength = playerBlocklist.length;
+      playerBlocklist = playerBlocklist.filter((id) => id !== user.id);
+      if (playerBlocklist.length === oldLength) {
+        return `${userMention(user.id)} is not in the blocklist.`;
+      }
+    }
+
+    const newSettings = {
+      ...oldSettings,
+      guildId,
+      channelId,
+      playerBlocklist,
+    };
+    logger.info({ newSettings }, 'Updating user blocklist');
+    await setChannelSettings(newSettings);
+    await deleteLatestStatSummary(guildId, channelId);
+
+    return subCommand === 'add'
+      ? `${userMention(user.id)} has been added to the blocklist.`
+      : `${userMention(user.id)} has been removed from the blocklist.`;
+  });
+
+  await interaction.editReply({ content: replyContent });
 }
 
 export async function handleClearCache(
@@ -224,9 +244,10 @@ export async function handleClearCache(
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   logger.info({ channelId }, 'Clearing channel cache');
-  const { deletedResultsCount } = await withChannelLock(guildId, channelId, () =>
-    clearChannelCache(guildId, channelId),
-  );
+  const { deletedResultsCount } = await withChannelLock(guildId, channelId, async () => {
+    clearNegativeNicknameCache(guildId);
+    return clearChannelCache(guildId, channelId);
+  });
 
   await interaction.editReply({
     content: `Cleared cache for this channel (removed ${deletedResultsCount} cached game result${deletedResultsCount === 1 ? '' : 's'}). Channel settings and linked nicknames were preserved.`,
