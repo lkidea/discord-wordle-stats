@@ -24,10 +24,15 @@ import {
 } from '../data.ts';
 import {
   assertTextChannel,
+  buildContainerMessages,
   canSendMessage,
+  clearNegativeNicknameCache,
+  isNicknameNegativeCached,
   isScoreSummaryMessage,
+  markNicknameUnresolved,
   parseUtcDate,
-  splitLinesIntoMessages,
+  WORDLE_GOLD_ACCENT,
+  WORDLE_GREEN_ACCENT,
 } from './utils.ts';
 
 import type {
@@ -40,7 +45,7 @@ import type {
 import type { Logger } from 'pino';
 
 import type { NicknameEntry, ResultDoc, UserStats, Winner } from '../data.ts';
-import type { ParsedUtcDate } from './utils.ts';
+import type { MessageSection, ParsedUtcDate } from './utils.ts';
 
 // Points assigned for a failed Wordle attempt (X)
 const DEFAULT_FAIL_SCORE = 7;
@@ -49,7 +54,7 @@ const DEFAULT_MIN_PLAYS = 0;
 
 const DEFAULT_MIN_DATE_TIMESTAMP = Date.UTC(2025, 4, 1);
 
-const MEMBER_FETCH_CONCURRENCY = 5;
+const MEMBER_SEARCH_CONCURRENCY = 5;
 
 export type SortMode = 'average' | 'confidence';
 
@@ -234,10 +239,30 @@ function sortUserStats(userStats: UserStats[], sortMode: SortMode): UserStats[] 
   return userStats.toSorted((a, b) => a.upperBound - b.upperBound || b.count - a.count);
 }
 
+function findMatchingMember(
+  members: Iterable<GuildMember>,
+  nickname: string,
+): GuildMember | undefined {
+  let fallbackMatch: GuildMember | undefined;
+  for (const member of members) {
+    if (member.displayName === nickname) {
+      return member;
+    }
+    if (
+      !fallbackMatch &&
+      (member.user.globalName === nickname || member.user.username === nickname)
+    ) {
+      fallbackMatch = member;
+    }
+  }
+  return fallbackMatch;
+}
+
 async function matchNicknames(
   results: ResultDoc[],
   guildId: string,
   channel: TextChannel,
+  logger: Logger,
 ): Promise<string[]> {
   const allResultNicknames = new Set<string>();
   for (const result of results) {
@@ -256,29 +281,39 @@ async function matchNicknames(
     return [];
   }
 
-  const unmatchedList = [...unmatchedNicknames];
-  const matchResults: Array<{ newNicknameEntry?: NicknameEntry; unresolvedNickname?: string }> = [];
+  const cachedUnresolved: string[] = [];
+  const toLookup: string[] = [];
+  for (const nickname of unmatchedNicknames) {
+    if (isNicknameNegativeCached(guildId, nickname)) {
+      cachedUnresolved.push(nickname);
+    } else {
+      toLookup.push(nickname);
+    }
+  }
+
+  const matchResults: { newNicknameEntry?: NicknameEntry; unresolvedNickname?: string }[] = [];
 
   /* eslint-disable no-await-in-loop */
-  for (let i = 0; i < unmatchedList.length; i += MEMBER_FETCH_CONCURRENCY) {
-    const batch = unmatchedList.slice(i, i + MEMBER_FETCH_CONCURRENCY);
+  for (let i = 0; i < toLookup.length; i += MEMBER_SEARCH_CONCURRENCY) {
+    const batch = toLookup.slice(i, i + MEMBER_SEARCH_CONCURRENCY);
     const batchResults = await Promise.all(
       batch.map(async (nickname) => {
         // Try cached members first
-        let matchedMember = channel.members.find(
-          (member) => member.nickname === nickname || member.displayName === nickname,
-        );
+        let matchedMember = findMatchingMember(channel.members.values(), nickname);
         if (matchedMember) return { newNicknameEntry: { nickname, userId: matchedMember.id } };
 
-        // Then query guild members
-        const queryResults = await channel.guild.members.fetch({ query: nickname, limit: 10 });
-        matchedMember = queryResults.find(
-          (member) => member.nickname === nickname || member.displayName === nickname,
-        );
-        if (matchedMember) return { newNicknameEntry: { nickname, userId: matchedMember.id } };
+        // Query guild members via REST search (rate-limit safe, avoids Gateway chunk timeouts)
+        try {
+          const queryResults = await channel.guild.members.search({ query: nickname, limit: 10 });
+          matchedMember = findMatchingMember(queryResults.values(), nickname);
+          if (matchedMember) return { newNicknameEntry: { nickname, userId: matchedMember.id } };
 
-        // No match found
-        return { unresolvedNickname: nickname };
+          markNicknameUnresolved(guildId, nickname);
+          return { unresolvedNickname: nickname };
+        } catch (error) {
+          logger.warn({ error, nickname }, 'Failed to search guild member for nickname');
+          return { unresolvedNickname: nickname };
+        }
       }),
     );
     matchResults.push(...batchResults);
@@ -290,7 +325,11 @@ async function matchNicknames(
     .filter((e): e is NicknameEntry => !!e);
   await addNicknames(guildId, newNicknameEntries);
 
-  return matchResults.map((match) => match.unresolvedNickname).filter((n): n is string => !!n);
+  const newlyUnresolved = matchResults
+    .map((match) => match.unresolvedNickname)
+    .filter((n): n is string => !!n);
+
+  return [...cachedUnresolved, ...newlyUnresolved];
 }
 
 async function calculateAverageScores(
@@ -421,27 +460,13 @@ async function runStats(
   const parsedOptionEnd =
     rawEndDate === undefined ? undefined : parseUtcDate(rawEndDate, 'end-date');
 
-  const channelSettings = await getChannelSettings(guildId, channelId);
-
-  const parsedChannelStart = channelSettings?.startDate
-    ? parseUtcDate(channelSettings.startDate, 'start-date')
-    : undefined;
-
-  const effectiveStartDate = allTime ? undefined : (parsedOptionStart ?? parsedChannelStart);
-  const effectiveEndDate = allTime ? undefined : parsedOptionEnd;
-
   if (
-    effectiveStartDate &&
-    effectiveEndDate &&
-    effectiveStartDate.startTimestamp > effectiveEndDate.endTimestamp
+    parsedOptionStart &&
+    parsedOptionEnd &&
+    parsedOptionStart.startTimestamp > parsedOptionEnd.endTimestamp
   ) {
-    if (parsedOptionStart) {
-      throw new Error(
-        `end-date (${effectiveEndDate.normalized}) cannot be before start-date (${effectiveStartDate.normalized}).`,
-      );
-    }
     throw new Error(
-      `end-date (${effectiveEndDate.normalized}) is before this channel's configured start-date (${effectiveStartDate.normalized}). Pass an earlier start-date (e.g. 2025-05-01) to query an earlier range.`,
+      `end-date (${parsedOptionEnd.normalized}) cannot be before start-date (${parsedOptionStart.normalized}).`,
     );
   }
 
@@ -450,16 +475,39 @@ async function runStats(
     (interaction.options.getString('sort-mode', false) as SortMode | null) ?? undefined;
   const optionMinPlays = interaction.options.getInteger('min-plays', false) ?? undefined;
 
-  const failScore = optionFailScore ?? channelSettings?.failScore ?? DEFAULT_FAIL_SCORE;
-  const sortMode: SortMode = optionSortMode ?? channelSettings?.sortMode ?? 'confidence';
-  const minPlays = optionMinPlays ?? channelSettings?.minPlays ?? DEFAULT_MIN_PLAYS;
-  const playerBlocklist = channelSettings?.playerBlocklist ?? [];
-
   await interaction.deferReply({
     flags: isDev ? MessageFlags.Ephemeral : undefined,
   });
 
   const statsData = await withChannelLock(guildId, channelId, async () => {
+    const channelSettings = await getChannelSettings(guildId, channelId);
+
+    const parsedChannelStart = channelSettings?.startDate
+      ? parseUtcDate(channelSettings.startDate, 'start-date')
+      : undefined;
+
+    const effectiveStartDate = allTime ? undefined : (parsedOptionStart ?? parsedChannelStart);
+    const effectiveEndDate = allTime ? undefined : parsedOptionEnd;
+
+    if (
+      effectiveStartDate &&
+      effectiveEndDate &&
+      effectiveStartDate.startTimestamp > effectiveEndDate.endTimestamp
+    ) {
+      throw new Error(
+        `end-date (${effectiveEndDate.normalized}) is before this channel's configured start-date (${effectiveStartDate.normalized}). Pass an earlier start-date (e.g. 2025-05-01) to query an earlier range.`,
+      );
+    }
+
+    const failScore = optionFailScore ?? channelSettings?.failScore ?? DEFAULT_FAIL_SCORE;
+    const sortMode: SortMode = optionSortMode ?? channelSettings?.sortMode ?? 'confidence';
+    const minPlays = optionMinPlays ?? channelSettings?.minPlays ?? DEFAULT_MIN_PLAYS;
+    const playerBlocklist = channelSettings?.playerBlocklist ?? [];
+
+    if (ignoreCache) {
+      clearNegativeNicknameCache(guildId);
+    }
+
     await saveHistoricalResults({
       logger,
       ignoreCache,
@@ -475,12 +523,23 @@ async function runStats(
       effectiveEndDate?.endTimestamp,
     );
 
+    const dateRangeLabel = formatDateRangeLabel(effectiveStartDate, effectiveEndDate);
+
     if (results.length === 0) {
-      return undefined;
+      return {
+        resultsCount: 0,
+        dateRangeLabel,
+        failScore,
+        sortMode,
+        unresolvedNicknames: [] as string[],
+        userStats: [] as UserStats[],
+      };
     }
 
     const latestResult = getLatestResult(results);
-    const unresolvedNicknames = onlyCache ? [] : await matchNicknames(results, guildId, channel);
+    const unresolvedNicknames = onlyCache
+      ? []
+      : await matchNicknames(results, guildId, channel, logger);
 
     logger.info({ resultsCount: results.length }, 'Calculating scores for leaderboard');
     const userStats = await calculateAverageScores(
@@ -511,22 +570,24 @@ async function runStats(
 
     return {
       resultsCount: results.length,
+      dateRangeLabel,
+      failScore,
+      sortMode,
       unresolvedNicknames,
       userStats,
     };
   });
 
-  const dateRangeLabel = formatDateRangeLabel(effectiveStartDate, effectiveEndDate);
+  const { resultsCount, dateRangeLabel, failScore, sortMode, unresolvedNicknames, userStats } =
+    statsData;
 
-  if (!statsData) {
+  if (resultsCount === 0) {
     const rangeSuffix = dateRangeLabel ? ` (${dateRangeLabel})` : '';
     await interaction.editReply({
       content: `No Wordle results found in ${channelMention(channelId)}${rangeSuffix}.`,
     });
     return;
   }
-
-  const { resultsCount, unresolvedNicknames, userStats } = statsData;
 
   const sortedUserStats = sortUserStats(userStats, sortMode);
   const displayedUserStats =
@@ -564,42 +625,84 @@ async function runStats(
   if (dateRangeLabel) metaParts.push(dateRangeLabel);
   metaParts.push(`fails score as ${failScore}`);
 
-  const contentLines = [
-    `-# ${titlePrefix} for ${resultsCount} game${resultsCount === 1 ? '' : 's'} in ${channelMention(channelId)} (${metaParts.join(', ')}). Sorted by ${sortDescription}.`,
-    ...(statsLines.length > 0 ? statsLines : ['No players match the current filters.']),
+  const sections: MessageSection[] = [
+    {
+      lines: [
+        `-# ${titlePrefix} for ${resultsCount} game${resultsCount === 1 ? '' : 's'} in ${channelMention(channelId)} (${metaParts.join(', ')}). Sorted by ${sortDescription}.`,
+      ],
+    },
+    {
+      lines: statsLines.length > 0 ? statsLines : ['No players match the current filters.'],
+      dividerBefore: true,
+    },
   ];
 
   if (unresolvedNicknames.length > 0) {
-    contentLines.push(
-      `These nicknames need to be manually matched: ${unresolvedNicknames.map((n) => `\`${n}\``).join(', ')}.`,
-    );
+    sections.push({
+      lines: [
+        'These nicknames need to be manually matched:',
+        ...unresolvedNicknames.map((nickname) => `- \`${nickname}\``),
+      ],
+      dividerBefore: true,
+    });
   }
 
   if (!canSendMessage(channel)) {
-    contentLines.push(
-      `-# btw, this bot can reply to the daily results when the ranks change if it has the Send Messages and Read Message History permissions in ${channelMention(channelId)}.`,
-    );
+    sections.push({
+      lines: [
+        `-# btw, this bot can reply to the daily results when the ranks change if it has the Send Messages and Read Message History permissions in ${channelMention(channelId)}.`,
+      ],
+      dividerBefore: true,
+    });
   }
 
-  const [firstChunk, ...followUpChunks] = splitLinesIntoMessages(contentLines);
+  const [firstContainer, ...overflowContainers] = buildContainerMessages(
+    sections,
+    WORDLE_GREEN_ACCENT,
+  );
+
+  if (!firstContainer) {
+    await interaction.editReply({
+      content: 'No stats available.',
+    });
+    return;
+  }
 
   await interaction.editReply({
-    content: firstChunk ?? 'No stats available.',
+    components: [firstContainer],
+    flags: MessageFlags.IsComponentsV2,
   });
 
-  const replyChannel = interaction.channel;
-  /* eslint-disable no-await-in-loop */
-  for (const chunk of followUpChunks) {
-    if (!isDev && replyChannel instanceof TextChannel && canSendMessage(replyChannel)) {
-      await replyChannel.send({ content: chunk });
-    } else {
-      await interaction.followUp({
-        content: chunk,
-        flags: isDev ? MessageFlags.Ephemeral : undefined,
-      });
-    }
+  if (overflowContainers.length === 0) {
+    return;
   }
-  /* eslint-enable no-await-in-loop */
+
+  const replyChannel = interaction.channel;
+  try {
+    /* eslint-disable no-await-in-loop */
+    for (const container of overflowContainers) {
+      if (!isDev && replyChannel instanceof TextChannel && canSendMessage(replyChannel)) {
+        await replyChannel.send({
+          components: [container],
+          flags: MessageFlags.IsComponentsV2,
+        });
+      } else {
+        await interaction.followUp({
+          components: [container],
+          flags: isDev
+            ? [MessageFlags.IsComponentsV2, MessageFlags.Ephemeral]
+            : MessageFlags.IsComponentsV2,
+        });
+      }
+    }
+    /* eslint-enable no-await-in-loop */
+  } catch (error) {
+    logger.error({ error }, 'Error sending overflow stats messages');
+    await interaction.followUp({
+      content: 'Failed to send the remaining stats messages.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
 }
 
 export async function handleStats(
@@ -627,7 +730,7 @@ export async function handleResultsMessageCreated(
     return;
   }
 
-  const replyContent = await withChannelLock(guildId, channelId, async () => {
+  const replyContainers = await withChannelLock(guildId, channelId, async () => {
     const prevStatSummary = await getLatestStatSummary(guildId, channelId);
     await saveHistoricalResults({
       ignoreCache: false,
@@ -646,12 +749,12 @@ export async function handleResultsMessageCreated(
 
     if (results.length === 0) {
       logger.info('No results within configured start-date, skipping ranking change');
-      return undefined;
+      return [];
     }
 
     const latestResult = getLatestResult(results);
 
-    await matchNicknames(results, guildId, channel);
+    await matchNicknames(results, guildId, channel, logger);
 
     const failScore = channelSettings?.failScore ?? DEFAULT_FAIL_SCORE;
     const sortMode: SortMode = channelSettings?.sortMode ?? 'confidence';
@@ -677,13 +780,13 @@ export async function handleResultsMessageCreated(
 
     if (!prevStatSummary) {
       logger.warn('No previous user stats to compare against');
-      return undefined;
+      return [];
     }
     const prevUserStats = prevStatSummary.userStats;
 
     if (prevStatSummary.messageId === latestResult.messageId) {
       logger.warn('Comparing the same results message, skipping');
-      return undefined;
+      return [];
     }
 
     const prevSortedUserStats = sortUserStats(prevUserStats, sortMode);
@@ -719,7 +822,7 @@ export async function handleResultsMessageCreated(
 
     if (rankChanges.length === 0) {
       logger.debug('No rank changes detected, skipping message');
-      return undefined;
+      return [];
     }
 
     const sortedRankChanges = rankChanges.toSorted(
@@ -747,20 +850,29 @@ export async function handleResultsMessageCreated(
       return `${diffChange} ${idDisplay} (${rankBeforeAfter})`;
     });
 
-    const contentLines = [`## Ranking order changed!`, ...statsLines];
-
-    // truncate to fit within Discord message limit
-    while (contentLines.join('\n').length > 2000) {
-      contentLines.pop();
-    }
-
-    return contentLines.join('\n');
+    return buildContainerMessages(
+      [{ lines: ['## Ranking order changed!'] }, { lines: statsLines, dividerBefore: true }],
+      WORDLE_GOLD_ACCENT,
+    );
   });
 
-  if (!replyContent) {
+  const [firstContainer, ...overflowContainers] = replyContainers;
+  if (!firstContainer) {
     return;
   }
 
   logger.debug('Replying to message');
-  await msg.reply(replyContent);
+  await msg.reply({
+    components: [firstContainer],
+    flags: MessageFlags.IsComponentsV2,
+  });
+
+  /* eslint-disable no-await-in-loop */
+  for (const container of overflowContainers) {
+    await channel.send({
+      components: [container],
+      flags: MessageFlags.IsComponentsV2,
+    });
+  }
+  /* eslint-enable no-await-in-loop */
 }
