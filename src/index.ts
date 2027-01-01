@@ -9,7 +9,7 @@ import {
   statsTop10Command,
 } from './commands.ts';
 import { botToken } from './config.ts';
-import { closeDb } from './data.ts';
+import { closeDb, waitForChannelLocks } from './data.ts';
 import {
   handleAddNickname,
   handleListNicknames,
@@ -75,9 +75,16 @@ async function handlerWrap(
           flags: MessageFlags.Ephemeral,
         });
       } else if (interaction.deferred) {
-        await interaction.editReply({
-          content,
-        });
+        try {
+          await interaction.editReply({
+            content,
+          });
+        } catch {
+          await interaction.followUp({
+            content,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
       } else {
         await interaction.reply({
           content,
@@ -149,6 +156,7 @@ async function shutdown(signal: string): Promise<void> {
   baseLogger.info({ signal }, 'Shutting down');
   try {
     await client.destroy();
+    await waitForChannelLocks(5000);
     await closeDb();
   } catch (error) {
     baseLogger.error({ error }, 'Error during shutdown');
