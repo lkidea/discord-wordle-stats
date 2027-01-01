@@ -19,8 +19,8 @@ import type {
   TextBasedChannel,
 } from 'discord.js';
 
-export const WORDLE_GREEN_ACCENT = 0x538d4e;
-export const WORDLE_GOLD_ACCENT = 0xb59f3b;
+export const WORDLE_GREEN_ACCENT = 0x490061;
+export const WORDLE_GOLD_ACCENT = 0xff00b5;
 export const MAX_COMPONENTS_V2_TEXT_LENGTH = 4000;
 
 const MAX_COMPONENTS_PER_CONTAINER = 39;
