@@ -1,7 +1,17 @@
 import { MessageFlags, userMention } from 'discord.js';
 
-import { addNickname, getAllUserNicknames, removeNickname } from '../data.ts';
-import { assertModerator } from './utils.ts';
+import {
+  addNickname,
+  deleteGuildStatSummaries,
+  getAllUserNicknames,
+  removeNickname,
+} from '../data.ts';
+import {
+  assertModerator,
+  buildContainerMessages,
+  clearNegativeNicknameCache,
+  WORDLE_GREEN_ACCENT,
+} from './utils.ts';
 
 import type { ChatInputCommandInteraction } from 'discord.js';
 import type { Logger } from 'pino';
@@ -33,6 +43,9 @@ export async function handleAddNickname(
   logger.info({ nickname, userId: user.id }, 'Adding nickname');
 
   await addNickname(guildId, nickname, user.id);
+  clearNegativeNicknameCache(guildId, nickname);
+  await deleteGuildStatSummaries(guildId);
+
   await interaction.reply({
     content: `Linked nickname "${nickname}" to ${userMention(user.id)}.`,
     flags: MessageFlags.Ephemeral,
@@ -52,6 +65,8 @@ export async function handleRemoveNickname(
   logger.info({ nickname }, 'Removing nickname');
   const removed = await removeNickname(guildId, nickname);
   if (removed) {
+    clearNegativeNicknameCache(guildId, nickname);
+    await deleteGuildStatSummaries(guildId);
     await interaction.reply({
       content: `Removed nickname "${nickname}".`,
       flags: MessageFlags.Ephemeral,
@@ -89,15 +104,27 @@ export async function handleListNicknames(
     return;
   }
 
-  const contentLines: string[] = [];
+  const lines = userNicknames.map((entry) => formatUserNicknames(entry));
+  const [firstContainer, ...overflowContainers] = buildContainerMessages(
+    [{ lines: ['### Linked nicknames:'] }, { lines, dividerBefore: true }],
+    WORDLE_GREEN_ACCENT,
+  );
 
-  for (const userNickname of userNicknames) {
-    contentLines.push(formatUserNicknames(userNickname));
-    if (contentLines.join('\n').length > 2000) {
-      contentLines.pop();
-      break;
-    }
+  if (!firstContainer) {
+    throw new Error('No nicknames to display.');
   }
 
-  await interaction.reply({ content: contentLines.join('\n'), flags: MessageFlags.Ephemeral });
+  await interaction.reply({
+    components: [firstContainer],
+    flags: [MessageFlags.IsComponentsV2, MessageFlags.Ephemeral],
+  });
+
+  /* eslint-disable no-await-in-loop */
+  for (const container of overflowContainers) {
+    await interaction.followUp({
+      components: [container],
+      flags: [MessageFlags.IsComponentsV2, MessageFlags.Ephemeral],
+    });
+  }
+  /* eslint-enable no-await-in-loop */
 }
