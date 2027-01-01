@@ -79,6 +79,7 @@ export interface ChannelSettingsDoc {
 }
 
 export type NicknameEntry = Pick<NicknameDoc, 'nickname' | 'userId'>;
+type NicknameMap = Map<string, string>;
 
 const db = new PouchDB<
   ResultDoc | NicknameDoc | LastMessageDoc | StatSummaryDoc | ChannelSettingsDoc
@@ -117,6 +118,23 @@ export async function withChannelLock<T>(
     if (channelLocks.get(key) === chain) {
       channelLocks.delete(key);
     }
+  }
+}
+
+export async function waitForChannelLocks(timeoutMs = 5000): Promise<void> {
+  const pending = [...channelLocks.values()];
+  if (pending.length === 0) return;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -202,8 +220,6 @@ export async function addNicknames(guildId: string, entries: NicknameEntry[]): P
     }),
   );
 }
-
-type NicknameMap = Map<string, string>;
 
 export async function getUserIdsFromNicknames(
   guildId: string,
@@ -424,10 +440,39 @@ export async function deleteLatestStatSummary(
   });
 }
 
+export async function deleteGuildStatSummaries(guildId: string): Promise<void> {
+  const prefix = `statSummary:${guildId}:`;
+  const res = await db.allDocs<StatSummaryDoc>({
+    include_docs: true,
+    startkey: prefix,
+    endkey: `${prefix}\uFFFF`,
+  });
+
+  const docsToDelete = res.rows
+    .map((row) => ('doc' in row ? row.doc : undefined))
+    .filter((doc): doc is PouchDB.Core.ExistingDocument<StatSummaryDoc> => !!doc)
+    .map((doc) => ({ ...doc, _deleted: true }));
+
+  if (docsToDelete.length > 0) {
+    await db.bulkDocs<StatSummaryDoc>(docsToDelete);
+  }
+}
+
 export async function clearChannelCache(
   guildId: string,
   channelId: string,
 ): Promise<{ deletedResultsCount: number }> {
+  // Delete cursor and stat summary first so an interrupted clear self-heals on next backfill
+  const lastMsgId = lastMessageId(guildId, channelId);
+  try {
+    const lastMsgDoc = await db.get<LastMessageDoc>(lastMsgId);
+    await db.remove(lastMsgDoc);
+  } catch {
+    // No lastMessage document exists yet
+  }
+
+  await deleteLatestStatSummary(guildId, channelId);
+
   const prefix = `result:${guildId}:${channelId}:`;
   const res = await db.allDocs<ResultDoc>({
     include_docs: true,
@@ -443,16 +488,6 @@ export async function clearChannelCache(
   if (docsToDelete.length > 0) {
     await db.bulkDocs<ResultDoc>(docsToDelete);
   }
-
-  const lastMsgId = lastMessageId(guildId, channelId);
-  try {
-    const lastMsgDoc = await db.get<LastMessageDoc>(lastMsgId);
-    await db.remove(lastMsgDoc);
-  } catch {
-    // No lastMessage document exists yet
-  }
-
-  await deleteLatestStatSummary(guildId, channelId);
 
   return { deletedResultsCount: docsToDelete.length };
 }
